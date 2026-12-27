@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v0.1.0 when dispatched manually)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-
+
+      - name: Run unit tests (host arch)
+        if: matrix.arch == 'x64'
+        run: cargo test --workspace --locked
+
+      - name: Build release binary (${{ matrix.target }})
+        run: cargo build --release --locked --target ${{ matrix.target }} -p tm-app
+
+      - name: Package release zip & SHA-256
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          $ver = $tag.TrimStart('v')
+          $zipName = "rustyfiles-traffic-monitor-$ver-${{ matrix.arch }}.zip"
+          $exePath = "target\${{ matrix.target }}\release\rustyfiles-traffic-monitor.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Missing release binary at $exePath"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $staging = "dist\staging-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item $exePath "$staging\rustyfiles-traffic-monitor.exe"
+          Compress-Archive -Path "$staging\rustyfiles-traffic-monitor.exe" -DestinationPath "dist\$zipName" -Force
+          $hash = (Get-FileHash -Path "dist\$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item "dist\$zipName").Length
+          "$hash  $zipName" | Out-File -FilePath "dist\$zipName.sha256" -Encoding ascii -NoNewline
+          Write-Host "Packaged $zipName ($size bytes, sha256=$hash)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            dist/rustyfiles-traffic-monitor-*.zip
+            dist/rustyfiles-traffic-monitor-*.zip.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create combined SHA256SUMS.txt
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/rustyfiles-traffic-monitor-*.zip
+            artifacts/rustyfiles-traffic-monitor-*.zip.sha256
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true
