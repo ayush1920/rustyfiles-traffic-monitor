@@ -3,7 +3,7 @@ pub fn raster(icon: &str, light_ink: bool, n: u32) -> Option<Vec<u8>> {
     use std::sync::Mutex;
     type Entry = (String, bool, u32, Vec<u8>);
     static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    if icon.is_empty() || !(1..=128).contains(&n) {
+    if icon.is_empty() || !(1..=256).contains(&n) {
         return None;
     }
     if let Some((_, _, _, data)) = CACHE
@@ -25,6 +25,7 @@ pub fn raster(icon: &str, light_ink: bool, n: u32) -> Option<Vec<u8>> {
 
 fn render(icon: &str, light_ink: bool, n: u32) -> Option<Vec<u8>> {
     let svg = match icon {
+        "App" => include_str!("../../../assets/icon.svg"),
         "Kiro" => include_str!("../../../assets/providers/kiro.svg"),
         "Antigravity" => include_str!("../../../assets/providers/antigravity.svg"),
         "Copilot" => include_str!("../../../assets/providers/githubcopilot.svg"),
@@ -53,7 +54,7 @@ fn render(icon: &str, light_ink: bool, n: u32) -> Option<Vec<u8>> {
 }
 #[test]
 fn all_brands_have_pixels() {
-    for id in tm_config::PLATFORMS.iter().copied().chain(["Temp"]) {
+    for id in tm_config::PLATFORMS.iter().copied().chain(["Temp", "App"]) {
         assert!(
             raster(id, true, 24)
                 .unwrap()

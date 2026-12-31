@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use tm_core::{ColorRef, FontInfo, SkinAlignment};
 use tm_plugin_host::recover_dual_pass_bgra;
-use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
@@ -18,8 +18,12 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipDisposeImage, GdipGetImageHeight, GdipGetImageWidth, GdiplusShutdown, GdiplusStartup,
     GdiplusStartupInput, GpBitmap, GpImage, ImageLockModeRead, Rect as GpRect,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, HICON, ICONINFO, ULW_ALPHA, UpdateLayeredWindow,
+    CreateIconIndirect, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXSMICON, SendMessageW, ULW_ALPHA,
+    UpdateLayeredWindow, WM_SETICON,
 };
 use windows::core::PCWSTR;
 
@@ -652,38 +656,32 @@ impl Drop for LayeredSurface {
     }
 }
 
-/// Generates a clean 32x32 ARGB system tray icon (`HICON`) without external asset dependencies.
-pub fn create_dynamic_tray_icon(dark_mode: bool, active_traffic: bool) -> Option<HICON> {
-    let size = 32i32;
-    let mut color_surf = LayeredSurface::new(size, size)?;
-    let mask_surf = LayeredSurface::new(size, size)?;
+/// Resource ID of the embedded multi-size `assets/icon.ico` (`RT_GROUP_ICON` = 1).
+pub const APP_ICON_RES_ID: usize = 1;
 
-    let bg = if dark_mode {
-        ColorRef::from_rgb(28, 36, 48)
-    } else {
-        ColorRef::from_rgb(240, 244, 250)
-    };
-    let border = if active_traffic {
-        ColorRef::from_rgb(96, 205, 255)
-    } else {
-        ColorRef::from_rgb(100, 125, 160)
-    };
-    let up_col = ColorRef::from_rgb(88, 214, 141);
-    let dn_col = ColorRef::from_rgb(96, 205, 255);
-
-    color_surf.fill_rect_rgba(2, 2, 28, 28, bg, 245);
-    color_surf.draw_rect_outline_rgba(2, 2, 28, 28, 2, border, 255);
-
-    // Up arrow (left half)
-    color_surf.fill_rect_rgba(9, 10, 4, 14, up_col, 255);
-    color_surf.fill_rect_rgba(7, 12, 8, 3, up_col, 255);
-    color_surf.fill_rect_rgba(9, 8, 4, 3, up_col, 255);
-
-    // Down arrow (right half)
-    color_surf.fill_rect_rgba(19, 8, 4, 14, dn_col, 255);
-    color_surf.fill_rect_rgba(17, 17, 8, 3, dn_col, 255);
-    color_surf.fill_rect_rgba(19, 21, 4, 3, dn_col, 255);
-
+fn create_hicon_from_app_svg(size: i32) -> Option<HICON> {
+    let sz = size.clamp(16, 256);
+    let premul = tm_engine::icons::raster("App", true, sz as u32)?;
+    if premul.len() < (sz as usize) * (sz as usize) * 4 {
+        return None;
+    }
+    let mut color_surf = LayeredSurface::new(sz, sz)?;
+    let mask_surf = LayeredSurface::new(sz, sz)?;
+    let dst = color_surf.pixels_mut();
+    for (src_px, dst_px) in premul.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let a = src_px[3] as u32;
+        if a == 0 {
+            dst_px.fill(0);
+        } else if a == 255 {
+            dst_px.copy_from_slice(src_px);
+        } else {
+            // Un-premultiply for Win32 32-bit ARGB HICON DIBs so antialiased edges stay bright.
+            dst_px[0] = ((src_px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            dst_px[1] = ((src_px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            dst_px[2] = ((src_px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+            dst_px[3] = a as u8;
+        }
+    }
     let icon_info = ICONINFO {
         fIcon: true.into(),
         xHotspot: 0,
@@ -695,6 +693,70 @@ pub fn create_dynamic_tray_icon(dark_mode: bool, active_traffic: bool) -> Option
         let _ = GdiFlush();
         CreateIconIndirect(&icon_info).ok()
     }
+}
+
+/// Loads the embedded multi-size application icon at `px` × `px`.
+/// When `shared` is true (`LR_SHARED`), Windows caches the handle for the process lifetime
+/// (safe to assign to `WNDCLASSW` / `WM_SETICON` repeatedly with zero handle leaks).
+pub fn load_app_icon(px: i32, shared: bool) -> Option<HICON> {
+    let sz = px.clamp(16, 256);
+    unsafe {
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            let flags = if shared { LR_SHARED } else { LR_DEFAULTCOLOR };
+            if let Ok(handle) = LoadImageW(
+                Some(hinst.into()),
+                PCWSTR(APP_ICON_RES_ID as *const u16),
+                IMAGE_ICON,
+                sz,
+                sz,
+                flags,
+            ) && !handle.is_invalid()
+            {
+                return Some(HICON(handle.0));
+            }
+        }
+    }
+    if shared {
+        // In test binaries without the linked `.res`, avoid leaking newly allocated HICONs per call.
+        None
+    } else {
+        create_hicon_from_app_svg(sz)
+    }
+}
+
+/// Applies DPI-matched `ICON_BIG` (taskbar / Alt+Tab) and `ICON_SMALL` (caption / small preview)
+/// to a top-level application window (`Settings`, `Traffic History`, `Connection Details`, etc.).
+pub fn apply_window_app_icon(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(96) };
+    let big_px = ((32 * dpi) / 96).max(32);
+    let small_px = ((16 * dpi) / 96).max(16);
+    unsafe {
+        if let Some(big) = load_app_icon(big_px, true) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+        }
+        if let Some(small) = load_app_icon(small_px, true) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+    }
+}
+
+/// Returns an owned DPI-matched transparent `HICON` for the system tray (`TrayIcon` destroys it).
+pub fn create_dynamic_tray_icon(_dark_mode: bool, _active_traffic: bool) -> Option<HICON> {
+    let tray_px = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+    load_app_icon(tray_px, false)
 }
 
 #[allow(dead_code)]

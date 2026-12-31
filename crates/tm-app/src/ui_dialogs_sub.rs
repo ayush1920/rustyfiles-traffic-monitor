@@ -175,6 +175,7 @@ pub fn open_or_focus_history(history: &HistoryTrafficFile, cfg: &AppConfig, look
         let wc = WNDCLASSW {
             lpfnWndProc: Some(history_wnd_proc),
             hInstance: hinst.into(),
+            hIcon: crate::gdi_util::load_app_icon(32, true).unwrap_or_default(),
             lpszClassName: PCWSTR(cls_w.as_ptr()),
             ..Default::default()
         };
@@ -199,6 +200,7 @@ pub fn open_or_focus_history(history: &HistoryTrafficFile, cfg: &AppConfig, look
         if hwnd.0.is_null() {
             return;
         }
+        crate::gdi_util::apply_window_app_icon(hwnd);
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let s = |v: i32| ((v * dpi) / 96).max(1);
         let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, s(740), s(580), SWP_NOMOVE);
@@ -998,6 +1000,7 @@ pub fn open_or_focus_connection_details(
         let wc = WNDCLASSW {
             lpfnWndProc: Some(conn_wnd_proc),
             hInstance: hinst.into(),
+            hIcon: crate::gdi_util::load_app_icon(32, true).unwrap_or_default(),
             lpszClassName: PCWSTR(cls_w.as_ptr()),
             ..Default::default()
         };
@@ -1022,6 +1025,7 @@ pub fn open_or_focus_connection_details(
         if hwnd.0.is_null() {
             return;
         }
+        crate::gdi_util::apply_window_app_icon(hwnd);
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let s = |v: i32| ((v * dpi) / 96).max(1);
         let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, s(580), s(510), SWP_NOMOVE);
@@ -1522,6 +1526,7 @@ pub fn open_plugin_details_dialog(
         let wc = WNDCLASSW {
             lpfnWndProc: Some(plugin_details_wnd_proc),
             hInstance: hinst.into(),
+            hIcon: crate::gdi_util::load_app_icon(32, true).unwrap_or_default(),
             lpszClassName: PCWSTR(cls_w.as_ptr()),
             ..Default::default()
         };
@@ -1546,6 +1551,7 @@ pub fn open_plugin_details_dialog(
         if hwnd.0.is_null() {
             return;
         }
+        crate::gdi_util::apply_window_app_icon(hwnd);
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let s = |v: i32| ((v * dpi) / 96).max(1);
         let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, s(520), s(420), SWP_NOMOVE);

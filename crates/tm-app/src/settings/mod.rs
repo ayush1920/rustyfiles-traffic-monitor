@@ -572,6 +572,7 @@ pub fn open_or_focus_settings(
         let wc = WNDCLASSW {
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinst.into(),
+            hIcon: crate::gdi_util::load_app_icon(32, true).unwrap_or_default(),
             lpszClassName: PCWSTR(cls_w.as_ptr()),
             ..Default::default()
         };
@@ -596,6 +597,7 @@ pub fn open_or_focus_settings(
         if hwnd.0.is_null() {
             return HWND::default();
         }
+        crate::gdi_util::apply_window_app_icon(hwnd);
 
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let s = |v: i32| ((v * dpi) / 96).max(1);

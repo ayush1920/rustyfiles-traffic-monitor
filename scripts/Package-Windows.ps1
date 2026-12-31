@@ -42,11 +42,11 @@ if ($lhmCandidates.Count -gt 0 -and (Test-Path -LiteralPath $csc) -and (Test-Pat
     $zipFiles.Add($lhmLic)
 }
 
-$zip=Join-Path $out "$id-0.1.2-x64.zip"
+$zip=Join-Path $out "$id-0.1.3-x64.zip"
 Compress-Archive -LiteralPath $zipFiles.ToArray() -DestinationPath $zip -Force
 $list=Get-Content -LiteralPath "$Fork\addons.json" -Encoding UTF8 -Raw | ConvertFrom-Json
 $info=$list.addons | Where-Object id -eq $id
-$info.version='0.1.2'
+$info.version='0.1.3'
 $info.files.x64.url=$zip
 $info.files.x64.size=(Get-Item -LiteralPath $zip).Length
 $info.files.x64.sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()

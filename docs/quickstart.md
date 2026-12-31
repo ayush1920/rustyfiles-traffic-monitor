@@ -1,4 +1,4 @@
-# TrafficMonitor 0.1.2
+# TrafficMonitor 0.1.3
 
 ## Windows
 
@@ -16,7 +16,7 @@ Install the standalone Debian package alone, or install both together from the d
 
 ```sh
 sha256sum -c SHA256SUMS
-sudo apt install ./traffic-monitor_0.1.2_amd64.deb ./xfce4-traffic-monitor-plugin_0.1.2_amd64.deb
+sudo apt install ./traffic-monitor_0.1.3_amd64.deb ./xfce4-traffic-monitor-plugin_0.1.3_amd64.deb
 ```
 
 Right-click the Xfce panel, choose **Panel → Add New Items → TrafficMonitor** and move the item beside the application menu, an expanding separator, or the clock. Click it to open settings. Removing the panel item restores the independent GTK window after five seconds. The desktop launcher and `traffic-monitor --standalone` open the independent view. On Wayland the compositor may choose the position. Use X11 for precise edge placement.

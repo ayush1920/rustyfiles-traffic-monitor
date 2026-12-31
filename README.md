@@ -131,6 +131,7 @@ rustyfiles-traffic-monitor/
 ├── README.md
 ├── assets/
 │   ├── icon.svg                   # Transparent plain vector add-on icon
+│   ├── icon.ico                   # Multi-size Windows taskbar/exe icon (16..256px)
 │   ├── icon-256.png               # 256x256 transparent RGBA add-on icon
 │   └── providers/                 # Optional AI provider SVG icons & license
 ├── .github/workflows/release.yml  # Tag CI for Windows x64/arm64 ZIPs & Ubuntu/Xfce .deb packages

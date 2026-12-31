@@ -3,7 +3,7 @@
 set -eu
 app=traffic-monitor
 panel=xfce4-traffic-monitor-plugin
-version=0.1.2
+version=0.1.3
 arch=$(dpkg --print-architecture)
 case $arch in
   amd64) triplet=x86_64-linux-gnu ;;
@@ -22,13 +22,14 @@ for pkg in "$app" "$panel"; do
         desc="TrafficMonitor desktop and quota monitor"
         deps="libc6 (>= 2.38), libgtk-3-0t64 | libgtk-3-0, libgdk-pixbuf-2.0-0, libglib2.0-0t64 | libglib2.0-0, libgcc-s1"
         install -Dm755 "$bin/rustyfiles-traffic-monitor" "$dest/usr/bin/traffic-monitor"
+        install -Dm644 assets/icon.svg "$dest/usr/share/icons/hicolor/scalable/apps/traffic-monitor.svg"
         mkdir -p "$dest/usr/share/applications"
         cat >"$dest/usr/share/applications/traffic-monitor.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=TrafficMonitor
 Comment=View network rates, resources and AI quotas
-Icon=utilities-system-monitor
+Icon=traffic-monitor
 Exec=traffic-monitor
 Categories=System;Monitor;
 Terminal=false
@@ -43,7 +44,7 @@ EOF
 Type=X-XFCE-PanelPlugin
 Name=TrafficMonitor
 Comment=Network, resources and AI quotas
-Icon=utilities-system-monitor
+Icon=traffic-monitor
 X-XFCE-Module=trafficmonitor
 X-XFCE-Internal=FALSE
 X-XFCE-API=2.0
