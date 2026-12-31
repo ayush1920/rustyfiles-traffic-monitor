@@ -130,7 +130,8 @@ rustyfiles-traffic-monitor/
 ├── LICENSE                        # MIT
 ├── README.md
 ├── assets/
-│   ├── icon-256.png               # 256x256 RGBA add-on icon
+│   ├── icon.svg                   # Transparent plain vector add-on icon
+│   ├── icon-256.png               # 256x256 transparent RGBA add-on icon
 │   └── providers/                 # Optional AI provider SVG icons & license
 ├── .github/workflows/release.yml  # Tag CI for Windows x64/arm64 ZIPs & Ubuntu/Xfce .deb packages
 ├── docs/
