@@ -23,7 +23,17 @@ Right-click the Xfce panel, choose **Panel → Add New Items → TrafficMonitor*
 
 Use `traffic-monitor --snapshot` to inspect a display frame. The optional Xfce Generic Monitor command is `traffic-monitor --genmon` with an existing instance. `--background` is for headless collection. Use `--refresh` to request quota data or `--quit` to stop the sampler. Remove the panel item first if you don't want it to start the sampler again.
 
-Settings live under `$XDG_CONFIG_HOME/traffic-monitor` (default `~/.config/traffic-monitor`), history under `$XDG_STATE_HOME/traffic-monitor`, and the local display socket under `$XDG_RUNTIME_DIR/traffic-monitor`. To build, run `bash scripts/package-linux.sh` on an amd64 Ubuntu 24.04 or newer system with Rust, a linker, GTK 3, libxfce4panel 2.0 and dpkg-deb. The app alone only needs GTK 3. Use **Display** for network selection, units and font. **Traffic history** shows daily, weekly, monthly, quarterly and yearly totals. Windows skins and DLLs require Windows.
+Settings live under `$XDG_CONFIG_HOME/traffic-monitor` (default `~/.config/traffic-monitor`), history under `$XDG_STATE_HOME/traffic-monitor`, and the local display socket under `$XDG_RUNTIME_DIR/traffic-monitor`. To build, run `bash scripts/package-linux.sh` on an amd64 Ubuntu 24.04 or newer system with Rust, a linker, GTK 3, libxfce4panel 2.0 and dpkg-deb. The app alone only needs GTK 3. Use **Display** for network selection, units and font, **Items** to toggle readings, **Hardware & Alerts** to inspect active sensors and configure `notify-send` alerts, and **Traffic history** for daily, weekly, monthly, quarterly and yearly totals. Windows skins and DLLs require Windows.
+
+## Hardware temperatures and sensors
+
+**CPU temperature** is enabled by default. Enabling **GPU**, **Disk**, or **Board** temperature in Settings automatically turns on its matching hardware probe.
+
+- **Linux (works out of the box, no root):** Reads `/sys/class/hwmon` (`coretemp`, `k10temp`, `zenpower`, `amdgpu`, `i915`, `xe`, `nvme`, `drivetemp`, SuperIO/EC chips), `/sys/class/thermal`, and NVIDIA `libnvidia-ml.so.1`. For SATA drive temps run `sudo modprobe drivetemp`; for unloaded motherboard SuperIO chips run `sudo apt install lm-sensors && sudo sensors-detect --auto`.
+- **Windows (no drivers bundled in the Store ZIP):** GPU temperature/load (NVIDIA `nvml.dll`, AMD `atiadlxx.dll`) and NVMe/SATA disk temperatures (Storage WMI + IOCTL) work out of the box. For accurate per-core CPU package and motherboard temperatures, use any one of:
+  1. **HWiNFO64** with *Settings → Shared Memory Support* enabled (auto-detected via `Global\HWiNFO_SENS_SM2`).
+  2. **LibreHardwareMonitor** or **OpenHardwareMonitor** running in the background (auto-detected via WMI).
+  3. Optional local bridge: run `.\scripts\Install-LhmHelper.ps1 -LhmDll "C:\path\to\LibreHardwareMonitorLib.dll"` to compile and install `tm-lhm-helper.exe` into `%APPDATA%\rustyfiles-traffic-monitor` (persists across Store updates).
 
 ## Provider setup
 
