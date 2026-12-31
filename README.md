@@ -25,7 +25,7 @@ A Rust desktop monitor for Windows and Xubuntu. Run it independently, embed live
 - Binary-compatible `#[repr(C)]` vtables for `ITMPlugin` (API v1..v8), `IPluginItem` (16 slots), `ITrafficMonitor` (12 slots), and `IPluginDrawer` (10 slots) on `x86_64-pc-windows-msvc`.
 - Thread-local UTF-16 scratch buffers for `GetMonitorValueString` and `GetStringRes` so background plugin pollers remain memory-safe.
 - Dual-pass 32-bit DIB rendering (`DrawItem` / `DrawItemEx`) recovering premultiplied BGRA alpha for both GDI+/`AlphaBlend` plugins (such as `AntigravityPlugin.dll`) and legacy `DrawTextW` GDI plugins.
-- A helper process per DLL by default, including an options dialog message loop, cached snapshots and command forwarding. Native handles stay local to the process.
+- Every `.dll` in the `plugins` folder (`%APPDATA%\rustyfiles-traffic-monitor\plugins`) is loaded when the monitor starts (unless disabled in Settings), using a separate helper process per DLL by default (including an options dialog message loop, cached snapshots and command forwarding). Native handles stay local to the process.
 - *ARM64 note*: On `aarch64-pc-windows-msvc`, x64 plugin `.dll` loading is gracefully disabled with a clear status message while all native monitoring and UI features operate normally.
 
 ### 4. `rustyfiles` Integration (`tm-app`)

@@ -42,16 +42,16 @@ if ($lhmCandidates.Count -gt 0 -and (Test-Path -LiteralPath $csc) -and (Test-Pat
     $zipFiles.Add($lhmLic)
 }
 
-$zip=Join-Path $out "$id-0.1.1-x64.zip"
+$zip=Join-Path $out "$id-0.1.2-x64.zip"
 Compress-Archive -LiteralPath $zipFiles.ToArray() -DestinationPath $zip -Force
 $list=Get-Content -LiteralPath "$Fork\addons.json" -Encoding UTF8 -Raw | ConvertFrom-Json
 $info=$list.addons | Where-Object id -eq $id
-$info.version='0.1.1'
+$info.version='0.1.2'
 $info.files.x64.url=$zip
 $info.files.x64.size=(Get-Item -LiteralPath $zip).Length
 $info.files.x64.sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
 $info.summary='Network and hardware readings beside Start, with optional AI quotas'
-$info.description='Live traffic and sensor history. Supports the patched Dock or an independent panel. Optional Antigravity, Codex, Kiro and Copilot sources can contact their services when enabled. Enable only plugins you trust.'
+$info.description='Live traffic and sensor history. Supports the patched Dock or an independent panel. Every DLL in the plugins folder (%APPDATA%\rustyfiles-traffic-monitor\plugins) is loaded when the monitor starts unless disabled in Settings. Optional Antigravity, Codex, Kiro and Copilot sources can contact their services when enabled. Enable only plugins you trust.'
 $info.usage='Open to start. Click to customize placement and quota icons. Right-click for quick actions.'
 [IO.File]::WriteAllText("$out\addons.json",($list|ConvertTo-Json -Depth 32),[Text.UTF8Encoding]::new($false))
 Copy-Item -LiteralPath "$Fork\target\release\rustyfiles.exe" -Destination "$out\rustyfiles.exe" -Force

@@ -1,4 +1,4 @@
-# TrafficMonitor 0.1.1
+# TrafficMonitor 0.1.2
 
 ## Windows
 
@@ -16,7 +16,7 @@ Install the standalone Debian package alone, or install both together from the d
 
 ```sh
 sha256sum -c SHA256SUMS
-sudo apt install ./traffic-monitor_0.1.1_amd64.deb ./xfce4-traffic-monitor-plugin_0.1.1_amd64.deb
+sudo apt install ./traffic-monitor_0.1.2_amd64.deb ./xfce4-traffic-monitor-plugin_0.1.2_amd64.deb
 ```
 
 Right-click the Xfce panel, choose **Panel → Add New Items → TrafficMonitor** and move the item beside the application menu, an expanding separator, or the clock. Click it to open settings. Removing the panel item restores the independent GTK window after five seconds. The desktop launcher and `traffic-monitor --standalone` open the independent view. On Wayland the compositor may choose the position. Use X11 for precise edge placement.
@@ -41,7 +41,7 @@ Smart Mode tracks decreases in the active profile. One decreasing family stays s
 
 ## Plugins
 
-Windows x64 DLLs in the monitor's `plugins` directory run in separate helpers by default. Restart after installing DLLs or enabling a native replacement. The Dock receives text values. Custom bitmaps stay in the standalone panel. A trusted DLL that requires raw handles can use the compatibility setting `in_process = true` under `[plugins]`, at the cost of crash isolation.
+Every Windows x64 DLL in the monitor's `plugins` folder (`%APPDATA%\rustyfiles-traffic-monitor\plugins`) is loaded when the monitor starts (unless disabled in Settings), running in a separate helper process by default. Restart after installing DLLs or enabling a native replacement. The Dock receives text values. Custom bitmaps stay in the standalone panel. A trusted DLL that requires raw handles can use the compatibility setting `in_process = true` under `[plugins]`, at the cost of crash isolation.
 
 Place a manifest in the configuration directory at `plugins/name.toml` or `plugins/name/plugin.toml`. Reopen **Plugins** to discover it. Choose **Enable / Disable**, edit its JSON options, then **Set options** and **Apply & Save**. On Linux select its nested page under **Plugins** and save. Each worker receives its own options object on poll. Discovery alone does not run a program.
 

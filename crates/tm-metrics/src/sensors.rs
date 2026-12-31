@@ -135,28 +135,28 @@ fn create_kill_on_close_job() -> Option<JobGuard> {
     }
 }
 
-fn find_lhm_helper_and_dll() -> Option<(PathBuf, Option<PathBuf>)> {
+fn lhm_helper_search_dirs(
+    exe_dir: Option<&Path>,
+    appdata: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         dirs.push(dir.to_path_buf());
-        // During `cargo test`, exe lives in `target/debug/deps`; check `target/release` and `target/debug`.
-        if let Some(parent) = dir.parent() {
-            dirs.push(parent.to_path_buf());
-            if let Some(grand) = parent.parent() {
-                dirs.push(grand.join("release"));
-                dirs.push(grand.join("debug"));
-            }
-        }
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
+    if let Some(appdata) = appdata
+        && !appdata.is_empty()
+    {
         dirs.push(PathBuf::from(appdata).join("rustyfiles-traffic-monitor"));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("target").join("release"));
-        dirs.push(cwd.join("dist").join("windows"));
-    }
+    dirs
+}
+
+fn find_lhm_helper_and_dll() -> Option<(PathBuf, Option<PathBuf>)> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let appdata = std::env::var_os("APPDATA");
+    let dirs = lhm_helper_search_dirs(exe_dir.as_deref(), appdata.as_deref());
 
     let helper = dirs
         .iter()
@@ -1845,6 +1845,22 @@ impl Default for SensorSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lhm_helper_search_dirs_only_checks_exe_dir_and_appdata() {
+        let exe_dir = PathBuf::from(r"C:\Apps\rustyfiles-traffic-monitor");
+        let appdata = std::ffi::OsStr::new(r"C:\Users\Test\AppData\Roaming");
+        let dirs = lhm_helper_search_dirs(Some(&exe_dir), Some(appdata));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"C:\Apps\rustyfiles-traffic-monitor"),
+                PathBuf::from(r"C:\Users\Test\AppData\Roaming\rustyfiles-traffic-monitor"),
+            ]
+        );
+        assert!(dirs.iter().all(|d| !d.ends_with(Path::new("target").join("release"))));
+        assert!(dirs.iter().all(|d| !d.ends_with(Path::new("dist").join("windows"))));
+    }
 
     #[test]
     fn acpi_tenths_kelvin_conversion() {

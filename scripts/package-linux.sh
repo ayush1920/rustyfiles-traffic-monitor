@@ -3,7 +3,7 @@
 set -eu
 app=traffic-monitor
 panel=xfce4-traffic-monitor-plugin
-version=0.1.1
+version=0.1.2
 arch=$(dpkg --print-architecture)
 case $arch in
   amd64) triplet=x86_64-linux-gnu ;;
