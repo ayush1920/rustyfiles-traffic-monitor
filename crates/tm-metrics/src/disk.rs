@@ -1,4 +1,82 @@
 use crate::pdh::PdhQuery;
+use tm_core::DriveSpaceInfo;
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+};
+use windows::core::PCWSTR;
+
+const DRIVE_FIXED: u32 = 3;
+
+/// Queries logical fixed drives on Windows (`C:`, `D:`, ...) with total/used/free bytes and fill %.
+pub fn query_drive_spaces() -> Vec<DriveSpaceInfo> {
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in buf[..len].split(|&c| c == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut root_w: Vec<u16> = part.to_vec();
+        root_w.push(0);
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
+        if dtype != DRIVE_FIXED {
+            continue;
+        }
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(root_w.as_ptr()),
+                Some(&mut avail),
+                Some(&mut total),
+                Some(&mut free),
+            )
+            .is_ok()
+        };
+        if !ok || total == 0 {
+            continue;
+        }
+        let used = total.saturating_sub(free);
+        let pct = ((used as f64 * 100.0) / (total as f64))
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        let mut vol_name = [0u16; 128];
+        let label = unsafe {
+            if GetVolumeInformationW(
+                PCWSTR(root_w.as_ptr()),
+                Some(&mut vol_name),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+            {
+                let nul = vol_name.iter().position(|&c| c == 0).unwrap_or(vol_name.len());
+                String::from_utf16_lossy(&vol_name[..nul]).trim().to_string()
+            } else {
+                String::new()
+            }
+        };
+        let mount = String::from_utf16_lossy(part)
+            .trim_end_matches('\\')
+            .to_ascii_uppercase();
+        out.push(DriveSpaceInfo {
+            mount,
+            label,
+            used_bytes: used,
+            total_bytes: total,
+            free_bytes: free,
+            used_percent: pct,
+        });
+    }
+    out.sort_by(|a, b| a.mount.cmp(&b.mount));
+    out
+}
 
 /// Converts PDH `% Idle Time` into disk utilization `[0, 100]`,
 /// clamping multi-queue NVMe/RAID `>100%` idle time cleanly (`DiskUsage.cpp`).
@@ -85,5 +163,17 @@ mod tests {
         assert_eq!(disk_utilization_from_idle(62.4), 38);
         assert_eq!(disk_utilization_from_idle(62.6), 37);
         assert_eq!(disk_utilization_from_idle(f64::NAN), 0);
+    }
+
+    #[test]
+    fn query_drive_spaces_finds_fixed_windows_volumes() {
+        let drives = query_drive_spaces();
+        assert!(!drives.is_empty(), "expected at least one fixed drive (e.g. C:)");
+        for d in &drives {
+            assert!(d.total_bytes > 0);
+            assert!(d.used_bytes <= d.total_bytes);
+            assert!(d.used_percent <= 100);
+            assert!(d.mount.ends_with(':'));
+        }
     }
 }

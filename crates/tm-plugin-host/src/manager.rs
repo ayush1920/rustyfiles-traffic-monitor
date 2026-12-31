@@ -1,3 +1,7 @@
+mod isolated;
+pub use isolated::helper;
+use isolated::{Remote, Request, WireItem};
+
 use crate::abi::{
     ExtendedInfoIndex, IPluginItemRaw, ITMPluginRaw, ITrafficMonitorRaw, KeyboardEventFlag,
     MonitorInfoRaw, MouseEventFlag, MouseEventType, OptionReturn, PluginInfoIndex,
@@ -33,7 +37,7 @@ pub enum PluginState {
     UnsupportedArchitecture(String),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PluginMetadata {
     pub name: String,
     pub description: String,
@@ -43,7 +47,7 @@ pub struct PluginMetadata {
     pub url: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtendedInfoSettings {
     pub label_text_color: ColorRef,
     pub value_text_color: ColorRef,
@@ -122,6 +126,7 @@ pub struct PluginCommandInfo {
 
 /// Non-owning handle to an `IPluginItem` owned by a `LoadedPlugin` inside `PluginManager`.
 pub struct PluginItemRef<'a> {
+    remote: Option<(&'a Remote, &'a WireItem)>,
     raw: *mut IPluginItemRaw,
     api_version: i32,
     id: String,
@@ -143,6 +148,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn label_text(&self) -> String {
+        if let Some((_, item)) = self.remote {
+            return item.label.clone();
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             read_wide_ptr((vtbl.get_item_lable_text)(self.raw))
@@ -150,6 +158,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn value_text(&self) -> String {
+        if let Some((_, item)) = self.remote {
+            return item.value.clone();
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             read_wide_ptr((vtbl.get_item_value_text)(self.raw))
@@ -157,6 +168,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn sample_text(&self) -> String {
+        if let Some((_, item)) = self.remote {
+            return item.sample.clone();
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             read_wide_ptr((vtbl.get_item_value_sample_text)(self.raw))
@@ -164,6 +178,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn is_custom_draw(&self) -> bool {
+        if let Some((_, item)) = self.remote {
+            return item.custom;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.is_custom_draw)(self.raw) != 0
@@ -171,6 +188,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn item_width(&self) -> i32 {
+        if let Some((_, item)) = self.remote {
+            return item.width;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.get_item_width)(self.raw)
@@ -178,6 +198,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn item_width_ex(&self, hdc: isize) -> i32 {
+        if let Some((_, item)) = self.remote {
+            return item.width;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.get_item_width_ex)(self.raw, hdc as *mut c_void)
@@ -191,12 +214,18 @@ impl<'a> PluginItemRef<'a> {
         value_color: ColorRef,
         dpi: i32,
     ) -> i32 {
+        if let Some((_, item)) = self.remote {
+            return (item.width * dpi / 96).clamp(12, 1536);
+        }
         let dc = hdc.map(|h| HDC(h as *mut c_void));
         let font = font_handle.map(|f| HFONT(f as *mut c_void));
         unsafe { measure_item_width(self.raw, self.api_version, dc, font, value_color.0, dpi) }
     }
 
     pub fn draw_item(&self, hdc: isize, x: i32, y: i32, w: i32, h: i32, dark_mode: bool) {
+        if self.remote.is_some() {
+            return;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.draw_item)(
@@ -220,7 +249,7 @@ impl<'a> PluginItemRef<'a> {
         h: i32,
         dark_mode: bool,
     ) -> bool {
-        if self.api_version < 8 {
+        if self.remote.is_some() || self.api_version < 8 {
             return false;
         }
         let mut drawer = PluginDrawerComObject::new(HDC(hdc as *mut c_void));
@@ -246,6 +275,9 @@ impl<'a> PluginItemRef<'a> {
         font_handle: Option<isize>,
         value_color: ColorRef,
     ) -> Result<RenderedBitmap, PluginError> {
+        if let Some((_, item)) = self.remote {
+            return item.bitmap(width, height);
+        }
         let font = font_handle.map(|f| HFONT(f as *mut c_void));
         unsafe {
             render_custom_item(
@@ -268,6 +300,16 @@ impl<'a> PluginItemRef<'a> {
         hwnd: isize,
         flag: MouseEventFlag,
     ) -> i32 {
+        if let Some((r, item)) = self.remote {
+            r.send(Request::Mouse(
+                item.id.clone(),
+                event_type as i32,
+                x,
+                y,
+                flag == MouseEventFlag::TaskbarWnd,
+            ));
+            return i32::from(event_type != MouseEventType::RightClick);
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.on_mouse_event)(
@@ -290,6 +332,17 @@ impl<'a> PluginItemRef<'a> {
         hwnd: isize,
         flag: KeyboardEventFlag,
     ) -> i32 {
+        if let Some((r, item)) = self.remote {
+            r.send(Request::Key(
+                item.id.clone(),
+                key,
+                ctrl,
+                shift,
+                alt,
+                flag == KeyboardEventFlag::TaskbarWnd,
+            ));
+            return 0;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.on_keyboard_event)(
@@ -305,6 +358,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn on_item_info(&self, info_type: i32, para1: isize, para2: isize) -> isize {
+        if self.remote.is_some() {
+            return 0;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.on_item_info)(
@@ -317,6 +373,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn is_draw_resource_usage_graph(&self) -> bool {
+        if let Some((_, item)) = self.remote {
+            return item.graph.is_some();
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.is_draw_resource_usage_graph)(self.raw) != 0
@@ -324,6 +383,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn resource_usage_graph_value(&self) -> f32 {
+        if let Some((_, item)) = self.remote {
+            return item.graph.unwrap_or_default();
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.get_resource_usage_graph_value)(self.raw)
@@ -331,6 +393,9 @@ impl<'a> PluginItemRef<'a> {
     }
 
     pub fn is_double_line_exclusive(&self) -> bool {
+        if let Some((_, item)) = self.remote {
+            return item.double;
+        }
         unsafe {
             let vtbl = &*(*self.raw).vptr;
             (vtbl.is_double_line_exclusive)(self.raw) != 0
@@ -346,6 +411,7 @@ struct CachedItemEntry {
 }
 
 pub struct LoadedPlugin {
+    remote: Option<Remote>,
     pub file_path: PathBuf,
     pub file_name: String,
     pub state: PluginState,
@@ -358,7 +424,7 @@ pub struct LoadedPlugin {
 
 impl LoadedPlugin {
     pub fn is_loaded(&self) -> bool {
-        self.state == PluginState::Loaded && !self.raw_plugin.is_null()
+        self.state == PluginState::Loaded && (!self.raw_plugin.is_null() || self.remote.is_some())
     }
 
     pub fn item_count(&self) -> usize {
@@ -369,6 +435,7 @@ impl LoadedPlugin {
         let entry = self.items.get(index)?;
         Some(PluginItemRef {
             raw: entry.raw,
+            remote: self.remote.as_ref().map(|r| (r, &r.items[&entry.id])),
             api_version: self.api_version,
             id: entry.id.clone(),
             name: entry.name.clone(),
@@ -379,6 +446,7 @@ impl LoadedPlugin {
     pub fn items(&self) -> impl Iterator<Item = PluginItemRef<'_>> {
         self.items.iter().map(|entry| PluginItemRef {
             raw: entry.raw,
+            remote: self.remote.as_ref().map(|r| (r, &r.items[&entry.id])),
             api_version: self.api_version,
             id: entry.id.clone(),
             name: entry.name.clone(),
@@ -387,6 +455,9 @@ impl LoadedPlugin {
     }
 
     pub fn data_required(&self) {
+        if self.remote.is_some() {
+            return;
+        }
         if !self.is_loaded() {
             return;
         }
@@ -397,6 +468,9 @@ impl LoadedPlugin {
     }
 
     pub fn on_monitor_info(&self, info: &MonitorInfoRaw) {
+        if self.remote.is_some() {
+            return;
+        }
         if !self.is_loaded() {
             return;
         }
@@ -407,6 +481,9 @@ impl LoadedPlugin {
     }
 
     pub fn tooltip_info(&self) -> String {
+        if let Some(r) = &self.remote {
+            return r.tip.clone();
+        }
         if !self.is_loaded() || self.api_version < 2 {
             return String::new();
         }
@@ -417,6 +494,9 @@ impl LoadedPlugin {
     }
 
     pub fn plugin_icon(&self) -> isize {
+        if self.remote.is_some() {
+            return 0;
+        }
         if !self.is_loaded() {
             return 0;
         }
@@ -427,6 +507,9 @@ impl LoadedPlugin {
     }
 
     pub fn command_count(&self) -> usize {
+        if let Some(r) = &self.remote {
+            return r.commands.len();
+        }
         if !self.is_loaded() || self.api_version < 5 {
             return 0;
         }
@@ -438,6 +521,9 @@ impl LoadedPlugin {
     }
 
     pub fn command_name(&self, index: usize) -> Option<String> {
+        if let Some(r) = &self.remote {
+            return r.commands.get(index).map(|c| c.0.clone());
+        }
         if !self.is_loaded() || self.api_version < 5 || index >= self.command_count() {
             return None;
         }
@@ -453,6 +539,9 @@ impl LoadedPlugin {
     }
 
     pub fn command_icon(&self, index: usize) -> isize {
+        if self.remote.is_some() {
+            return 0;
+        }
         if !self.is_loaded() || self.api_version < 5 || index >= self.command_count() {
             return 0;
         }
@@ -463,6 +552,9 @@ impl LoadedPlugin {
     }
 
     pub fn is_command_checked(&self, index: usize) -> bool {
+        if let Some(r) = &self.remote {
+            return r.commands.get(index).is_some_and(|c| c.1);
+        }
         if !self.is_loaded() || self.api_version < 5 || index >= self.command_count() {
             return false;
         }
@@ -489,6 +581,10 @@ impl LoadedPlugin {
     }
 
     pub fn on_plugin_command(&self, index: usize, hwnd: isize, para: isize) {
+        if let Some(r) = &self.remote {
+            r.send(Request::Command(index));
+            return;
+        }
         if !self.is_loaded() || self.api_version < 5 || index >= self.command_count() {
             return;
         }
@@ -508,6 +604,10 @@ impl LoadedPlugin {
     /// To prevent Win32 cross-thread `EnableWindow` deadlocks, `parent_hwnd` is only passed
     /// to the plugin if it is a valid window owned by the current thread; otherwise `null` is used.
     pub fn show_options_dialog(&self, parent_hwnd: isize) -> OptionReturn {
+        if let Some(r) = &self.remote {
+            r.send(Request::Options);
+            return OptionReturn::OptionUnchanged;
+        }
         if !self.is_loaded() {
             return OptionReturn::OptionNotProvided;
         }
@@ -520,6 +620,9 @@ impl LoadedPlugin {
     }
 
     pub fn push_extended_info(&self, settings: &ExtendedInfoSettings, plugins_dir_w: &[u16]) {
+        if self.remote.is_some() {
+            return;
+        }
         if !self.is_loaded() || self.api_version < 2 {
             return;
         }
@@ -761,6 +864,14 @@ impl PluginManager {
     /// Discovers and loads all `*.dll` plugins inside `<config_dir>\plugins\`, skipping
     /// any file names listed in `disabled_file_names`.
     pub fn load_plugins(&mut self, disabled_file_names: &[String]) -> Result<(), PluginError> {
+        self.discover(disabled_file_names, false)
+    }
+
+    pub fn discover(
+        &mut self,
+        disabled_file_names: &[String],
+        isolated: bool,
+    ) -> Result<(), PluginError> {
         self.ensure_plugins_dir()?;
         let entries = std::fs::read_dir(&self.shared.plugins_dir)?;
         let mut dll_paths: Vec<PathBuf> = Vec::new();
@@ -796,10 +907,26 @@ impl PluginManager {
                     hmodule: None,
                     raw_plugin: std::ptr::null_mut(),
                     items: Vec::new(),
+                    remote: None,
                 });
                 continue;
             }
-            let _ = self.load_plugin_file(&path);
+            if isolated {
+                let remote = Remote::spawn(&path);
+                self.plugins.push(LoadedPlugin {
+                    file_path: path,
+                    file_name,
+                    state: PluginState::ModuleLoadFailed("Starting helper".into()),
+                    api_version: 0,
+                    metadata: PluginMetadata::default(),
+                    hmodule: None,
+                    raw_plugin: std::ptr::null_mut(),
+                    items: vec![],
+                    remote: Some(remote),
+                });
+            } else {
+                let _ = self.load_plugin_file(&path);
+            }
         }
 
         Ok(())
@@ -831,6 +958,7 @@ impl PluginManager {
                 hmodule: None,
                 raw_plugin: std::ptr::null_mut(),
                 items: Vec::new(),
+                remote: None,
             });
             return Err(PluginError::UnsupportedArchitecture);
         }
@@ -852,6 +980,7 @@ impl PluginManager {
                         hmodule: None,
                         raw_plugin: std::ptr::null_mut(),
                         items: Vec::new(),
+                        remote: None,
                     });
                     return Err(PluginError::UnsupportedArchitecture);
                 }
@@ -865,6 +994,7 @@ impl PluginManager {
                         hmodule: None,
                         raw_plugin: std::ptr::null_mut(),
                         items: Vec::new(),
+                        remote: None,
                     });
                     return Err(PluginError::Io(err));
                 }
@@ -883,6 +1013,7 @@ impl PluginManager {
                         hmodule: None,
                         raw_plugin: std::ptr::null_mut(),
                         items: Vec::new(),
+                        remote: None,
                     });
                     return Err(PluginError::LoadLibraryFailed {
                         path: path.to_path_buf(),
@@ -909,6 +1040,7 @@ impl PluginManager {
                     hmodule: None,
                     raw_plugin: std::ptr::null_mut(),
                     items: Vec::new(),
+                    remote: None,
                 });
                 return Err(PluginError::MissingEntrypoint {
                     path: path.to_path_buf(),
@@ -932,18 +1064,15 @@ impl PluginManager {
                     hmodule: None,
                     raw_plugin: std::ptr::null_mut(),
                     items: Vec::new(),
+                    remote: None,
                 });
                 return Err(PluginError::NullPluginInstance {
                     path: path.to_path_buf(),
                 });
             }
 
-            let idx = self.register_raw_plugin(
-                path.to_path_buf(),
-                file_name,
-                Some(hmodule),
-                raw_plugin,
-            )?;
+            let idx =
+                self.register_raw_plugin(path.to_path_buf(), file_name, Some(hmodule), raw_plugin)?;
             Ok(idx)
         }
     }
@@ -989,6 +1118,7 @@ impl PluginManager {
                 hmodule: None,
                 raw_plugin: std::ptr::null_mut(),
                 items: Vec::new(),
+                remote: None,
             });
             return Err(PluginError::UnsupportedApiVersion {
                 path: file_path,
@@ -1020,6 +1150,7 @@ impl PluginManager {
             hmodule,
             raw_plugin,
             items: Vec::new(),
+            remote: None,
         };
 
         if api_version >= 2 {

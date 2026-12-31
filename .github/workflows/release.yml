@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (defaults to v0.1.0 when dispatched manually)"
+        description: "Release tag (defaults to v0.1.1 when dispatched manually)"
         required: false
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -70,10 +70,11 @@ jobs:
           $staging = "dist\staging-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           Copy-Item $exePath "$staging\rustyfiles-traffic-monitor.exe"
-          Compress-Archive -Path "$staging\rustyfiles-traffic-monitor.exe" -DestinationPath "dist\$zipName" -Force
+          Copy-Item assets/providers/LICENSE "$staging\Provider-icons-LICENSE.txt"
+          Compress-Archive -Path "$staging\*" -DestinationPath "dist\$zipName" -Force
           $hash = (Get-FileHash -Path "dist\$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
           $size = (Get-Item "dist\$zipName").Length
-          "$hash  $zipName" | Out-File -FilePath "dist\$zipName.sha256" -Encoding ascii -NoNewline
+          "$hash  $zipName" | Out-File -FilePath "dist\$zipName.sha256" -Encoding ascii
           Write-Host "Packaged $zipName ($size bytes, sha256=$hash)"
 
       - name: Upload artifacts
@@ -84,9 +85,39 @@ jobs:
             dist/rustyfiles-traffic-monitor-*.zip
             dist/rustyfiles-traffic-monitor-*.zip.sha256
 
+  linux:
+    name: Xubuntu packages and Xfce smoke test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK and Xfce runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-0t64 libxfce4panel-2.0-4 python3-gi gir1.2-gtk-3.0 xvfb xauth xdotool x11-utils
+      - run: cargo test --workspace --locked --lib
+      - run: bash scripts/package-linux.sh
+      - name: Check standalone and panel against an isolated test profile
+        run: |
+          set -eu
+          for pkg in dist/linux/*.deb; do dpkg-deb -x "$pkg" extracted; done
+          export PATH="$PWD/extracted/usr/bin:$PATH"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/settings" XDG_RUNTIME_DIR="$RUNNER_TEMP/socket" XDG_STATE_HOME="$RUNNER_TEMP/state"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          xvfb-run -a bash -c 'TM_TEST_DISPLAY="$DISPLAY" /usr/bin/python3 scripts/test-xfce.py "$1"' _ extracted/usr/lib/*/xfce4/panel/plugins/libtrafficmonitor.so
+          (cd dist/linux && sha256sum -c SHA256SUMS && cp SHA256SUMS linux.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/linux/*.deb
+            dist/linux/linux.sha256
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -108,5 +139,6 @@ jobs:
           files: |
             artifacts/rustyfiles-traffic-monitor-*.zip
             artifacts/rustyfiles-traffic-monitor-*.zip.sha256
+            artifacts/*.deb
             artifacts/SHA256SUMS.txt
           generate_release_notes: true

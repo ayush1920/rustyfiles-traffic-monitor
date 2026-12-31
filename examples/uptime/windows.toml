@@ -1,0 +1,4 @@
+v = 1
+id = "example.uptime"
+executable = "uptime.exe"
+interval = 5

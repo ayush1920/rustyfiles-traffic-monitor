@@ -12,6 +12,14 @@ use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_TYPE_TUNNEL: u32 = 131;
 const AUTO_SELECT_FAILOVER_MS: u64 = 30_000;
+/// Fallback physical ceiling (100 Gbps = 12.5 GB/s) to reject corrupt NDIS suspend/resume spikes.
+const MAX_FALLBACK_RATE_BYTES_PER_SEC: u64 = 12_500_000_000;
+/// Minimum per-poll delta ceiling (4 GiB) so multi-second wake intervals never clip legitimate transfers.
+const MIN_PLAUSIBLE_POLL_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Background broadcast/ARP/mDNS noise ceiling (< 1 KiB/s) for trickle failover when another NIC is active.
+const AUTO_TRICKLE_MAX_BPS: u64 = 1024;
+/// Minimum active throughput (>= 4 KiB/s) on an alternate NIC to trigger trickle failover timer.
+const AUTO_ACTIVE_ALT_MIN_BPS: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdapterSelectionMode {
@@ -64,11 +72,34 @@ impl RawAdapterSnapshot {
         self.is_hardware && self.is_up && !self.is_loopback && !self.is_filter
     }
 
+    pub fn has_default_gateway(&self) -> bool {
+        !self.gateways.is_empty()
+    }
+
+    pub fn is_wan_miniport_or_switch_ext(&self) -> bool {
+        let desc = self.description.to_ascii_lowercase();
+        let alias = self.friendly_name.to_ascii_lowercase();
+        desc.starts_with("wan miniport")
+            || desc.contains("virtual switch extension")
+            || alias.starts_with("vswitch (")
+    }
+
+    pub fn is_eligible_fallback_nic(&self) -> bool {
+        self.is_up
+            && !self.is_loopback
+            && !self.is_filter
+            && !self.is_wan_miniport_or_switch_ext()
+    }
+
     pub fn matches_filter(&self, show_all_interface: bool) -> bool {
         if show_all_interface {
             return true;
         }
-        if self.is_loopback || self.is_filter || self.interface_type == IF_TYPE_TUNNEL {
+        if self.is_loopback
+            || self.is_filter
+            || self.interface_type == IF_TYPE_TUNNEL
+            || self.is_wan_miniport_or_switch_ext()
+        {
             return false;
         }
         if self.is_hardware {
@@ -79,6 +110,7 @@ impl RawAdapterSnapshot {
     }
 
     pub fn matches_name(&self, target: &str) -> bool {
+        let target = target.trim();
         if target.is_empty() {
             return false;
         }
@@ -168,26 +200,35 @@ impl NetworkTracker {
             }
         }
 
-        // Compute per-adapter deltas safely (ignoring newly appeared or counter-reset adapters).
+        // Compute per-adapter deltas safely (ignoring newly appeared, counter-reset, or corrupt u64::MAX spikes).
         let mut current_luids = HashSet::with_capacity(raw_adapters.len());
         let mut per_adapter_deltas: HashMap<u64, (u64, u64)> =
             HashMap::with_capacity(raw_adapters.len());
 
         for adapter in raw_adapters {
             current_luids.insert(adapter.luid);
+            // Reject bogus u64::MAX NDIS register reads without poisoning the stored baseline.
+            if adapter.bytes_recv_total == u64::MAX || adapter.bytes_sent_total == u64::MAX {
+                per_adapter_deltas.insert(adapter.luid, (0, 0));
+                continue;
+            }
+            let max_poll_delta = max_plausible_poll_delta(adapter.link_speed_bps, elapsed_ms_safe);
+
             let (d_in, d_out, prev_session_in, prev_session_out, prev_uptime_ms) =
                 if let Some(prev) = self.prev_by_luid.get(&adapter.luid) {
                     let (d_in, d_out) = if prev.was_up && adapter.is_up {
-                        let d_in = if adapter.bytes_recv_total >= prev.in_octets {
+                        let raw_in = if adapter.bytes_recv_total >= prev.in_octets {
                             adapter.bytes_recv_total - prev.in_octets
                         } else {
                             0
                         };
-                        let d_out = if adapter.bytes_sent_total >= prev.out_octets {
+                        let raw_out = if adapter.bytes_sent_total >= prev.out_octets {
                             adapter.bytes_sent_total - prev.out_octets
                         } else {
                             0
                         };
+                        let d_in = if raw_in <= max_poll_delta { raw_in } else { 0 };
+                        let d_out = if raw_out <= max_poll_delta { raw_out } else { 0 };
                         (d_in, d_out)
                     } else {
                         (0, 0)
@@ -234,10 +275,23 @@ impl NetworkTracker {
 
         match mode {
             AdapterSelectionMode::SelectAll => {
-                // Sum deltas across all visible active hardware interfaces (`HardwareInterface` & `IfOperStatusUp`),
-                // ignoring interfaces that appeared/disappeared or reset counters between polls.
+                // Sum deltas across the active physical hardware pool (excluding NDIS filters, loopbacks,
+                // and Hyper-V/WSL/VPN virtual overlays that mirror physical NIC traffic), or fall back
+                // cleanly to routed active virtual NICs inside VM guests where no hardware flag exists.
+                let pool = select_active_pool(&filtered);
+                let mut seen_if_counters: HashSet<(u32, u64, u64)> =
+                    HashSet::with_capacity(pool.len());
                 let mut count = 0usize;
-                for adapter in filtered.iter().copied().filter(|a| a.is_active_hardware()) {
+                for adapter in pool {
+                    if (adapter.bytes_recv_total > 0 || adapter.bytes_sent_total > 0)
+                        && !seen_if_counters.insert((
+                            adapter.index,
+                            adapter.bytes_recv_total,
+                            adapter.bytes_sent_total,
+                        ))
+                    {
+                        continue;
+                    }
                     if let Some(&(d_in, d_out)) = per_adapter_deltas.get(&adapter.luid) {
                         delta_down_bytes = delta_down_bytes.saturating_add(d_in);
                         delta_up_bytes = delta_up_bytes.saturating_add(d_out);
@@ -249,25 +303,17 @@ impl NetworkTracker {
                 }
             }
             AdapterSelectionMode::Single(target_name) => {
-                let matched = filtered
-                    .iter()
-                    .copied()
-                    .find(|a| a.matches_name(target_name))
-                    .or_else(|| {
-                        raw_adapters
-                            .iter()
-                            .filter(|a| {
-                                show_all_interface || !is_hidden_adapter(a, hidden_connections)
-                            })
-                            .find(|a| a.matches_name(target_name))
-                    });
+                let matched = match_single_adapter(
+                    target_name,
+                    &filtered,
+                    raw_adapters,
+                    show_all_interface,
+                    hidden_connections,
+                );
                 if let Some(adapter) = matched {
-                    let switch_happened = self.selected_luid != Some(adapter.luid);
                     self.selected_luid = Some(adapter.luid);
                     active_adapter_name = Some(display_adapter_name(adapter));
-                    if !switch_happened
-                        && let Some(&(d_in, d_out)) = per_adapter_deltas.get(&adapter.luid)
-                    {
+                    if let Some(&(d_in, d_out)) = per_adapter_deltas.get(&adapter.luid) {
                         delta_down_bytes = d_in;
                         delta_up_bytes = d_out;
                     }
@@ -276,17 +322,15 @@ impl NetworkTracker {
                 }
             }
             AdapterSelectionMode::AutoSelect => {
-                let selected = self.selected_luid.and_then(|luid| {
-                    filtered
-                        .iter()
-                        .copied()
-                        .find(|a| a.luid == luid && a.is_up)
-                });
+                let pool = select_active_pool(&filtered);
+                let selected = self
+                    .selected_luid
+                    .and_then(|luid| pool.iter().copied().find(|a| a.luid == luid));
 
                 let (current, just_selected) = match selected {
-                    Some(curr) if curr.is_active_hardware() => (Some(curr), false),
-                    _ => {
-                        let picked = pick_auto_adapter(&filtered, &per_adapter_deltas, None);
+                    Some(curr) => (Some(curr), false),
+                    None => {
+                        let picked = pick_auto_adapter(&pool, &filtered, &per_adapter_deltas);
                         self.selected_luid = picked.map(|a| a.luid);
                         self.zero_traffic_ms = 0;
                         (picked, true)
@@ -299,13 +343,27 @@ impl NetworkTracker {
                     delta_up_bytes = d_out;
                     active_adapter_name = Some(display_adapter_name(curr));
 
-                    if !just_selected && d_in == 0 && d_out == 0 {
+                    let curr_delta = d_in.saturating_add(d_out);
+                    let curr_bps = curr_delta.saturating_mul(1000) / elapsed_ms_safe;
+                    let max_alt_delta = pool
+                        .iter()
+                        .copied()
+                        .filter(|a| a.luid != curr.luid)
+                        .filter_map(|a| per_adapter_deltas.get(&a.luid))
+                        .map(|&(i, o)| i.saturating_add(o))
+                        .max()
+                        .unwrap_or(0);
+                    let max_alt_bps = max_alt_delta.saturating_mul(1000) / elapsed_ms_safe;
+                    let trickle_dwarfed = curr_bps < AUTO_TRICKLE_MAX_BPS
+                        && max_alt_bps >= AUTO_ACTIVE_ALT_MIN_BPS
+                        && max_alt_delta >= curr_delta.saturating_mul(8);
+
+                    if !just_selected && (curr_delta == 0 || trickle_dwarfed) {
                         self.zero_traffic_ms = self.zero_traffic_ms.saturating_add(elapsed_ms);
                         if self.zero_traffic_ms >= AUTO_SELECT_FAILOVER_MS {
                             self.zero_traffic_ms = 0;
                             if let Some(better) =
-                                pick_auto_adapter(&filtered, &per_adapter_deltas, Some(curr.luid))
-                                && better.luid != curr.luid
+                                pick_failover_adapter(&pool, &per_adapter_deltas, curr)
                             {
                                 self.selected_luid = Some(better.luid);
                                 active_adapter_name = Some(display_adapter_name(better));
@@ -315,7 +373,7 @@ impl NetworkTracker {
                                 delta_up_bytes = b_out;
                             }
                         }
-                    } else if d_in > 0 || d_out > 0 {
+                    } else if curr_delta > 0 {
                         self.zero_traffic_ms = 0;
                     }
                 }
@@ -369,11 +427,20 @@ impl Default for NetworkTracker {
     }
 }
 
+fn max_plausible_poll_delta(link_speed_bps: u64, elapsed_ms_safe: u64) -> u64 {
+    let link_bytes_per_sec = (link_speed_bps / 8).saturating_mul(4);
+    let max_rate = link_bytes_per_sec.max(MAX_FALLBACK_RATE_BYTES_PER_SEC);
+    let window_ms = elapsed_ms_safe.max(1000);
+    (max_rate.saturating_mul(window_ms) / 1000).max(MIN_PLAUSIBLE_POLL_CAP_BYTES)
+}
+
 fn is_hidden_adapter(adapter: &RawAdapterSnapshot, hidden_connections: &[String]) -> bool {
     hidden_connections.iter().any(|hidden| {
-        !hidden.is_empty()
-            && (adapter.name.eq_ignore_ascii_case(hidden)
-                || adapter.description.eq_ignore_ascii_case(hidden))
+        let h = hidden.trim();
+        !h.is_empty()
+            && (adapter.name.eq_ignore_ascii_case(h)
+                || adapter.description.eq_ignore_ascii_case(h)
+                || adapter.friendly_name.eq_ignore_ascii_case(h))
     })
 }
 
@@ -399,50 +466,205 @@ fn display_adapter_name(adapter: &RawAdapterSnapshot) -> String {
     }
 }
 
-fn pick_auto_adapter<'a>(
-    candidates: &[&'a RawAdapterSnapshot],
-    deltas: &HashMap<u64, (u64, u64)>,
-    exclude_luid_when_idle: Option<u64>,
-) -> Option<&'a RawAdapterSnapshot> {
-    let hw_up: Vec<&RawAdapterSnapshot> = candidates
+/// Selects the active candidate pool for `SelectAll` and `AutoSelect`:
+/// - Tier 1: Active physical hardware NICs (`is_active_hardware()`), preventing double-counting
+///   across Hyper-V/WSL `vEthernet` NAT switches, VPN tunnels, and NDIS filter layers.
+/// - Tier 2: When no physical hardware NIC is up (e.g., VM guests, paravirtualized NICs, or
+///   USB-RNDIS / PPP-only connections), active non-loopback non-filter non-WAN-miniport NICs,
+///   preferring routed interfaces with a default gateway if present.
+fn select_active_pool<'a>(candidates: &[&'a RawAdapterSnapshot]) -> Vec<&'a RawAdapterSnapshot> {
+    let hw_up: Vec<&'a RawAdapterSnapshot> = candidates
         .iter()
         .copied()
         .filter(|a| a.is_active_hardware())
         .collect();
+    if !hw_up.is_empty() {
+        return hw_up;
+    }
 
-    // 1. Prefer an active hardware interface with live traffic delta in this interval.
-    if let Some(best_delta) = hw_up
+    let sw_up: Vec<&'a RawAdapterSnapshot> = candidates
         .iter()
         .copied()
-        .filter(|a| Some(a.luid) != exclude_luid_when_idle)
+        .filter(|a| a.is_eligible_fallback_nic())
+        .collect();
+    if sw_up.iter().any(|a| a.has_default_gateway()) {
+        return sw_up
+            .into_iter()
+            .filter(|a| a.has_default_gateway())
+            .collect();
+    }
+    sw_up
+}
+
+fn strip_adapter_instance_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some((base, num)) = trimmed.rsplit_once(" #")
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        return base.trim();
+    }
+    trimmed
+}
+
+fn match_single_adapter<'a>(
+    target_name: &str,
+    filtered: &[&'a RawAdapterSnapshot],
+    raw_adapters: &'a [RawAdapterSnapshot],
+    show_all_interface: bool,
+    hidden_connections: &[String],
+) -> Option<&'a RawAdapterSnapshot> {
+    let target = target_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+
+    let rank = |a: &&RawAdapterSnapshot| -> (bool, bool, bool, bool) {
+        (!a.is_filter, !a.is_loopback, a.is_up, a.is_hardware)
+    };
+
+    // 1. Exact case-insensitive match in visible filtered list (preferring non-filter & up).
+    if let Some(best) = filtered
+        .iter()
+        .copied()
+        .filter(|a| a.matches_name(target))
+        .max_by_key(rank)
+    {
+        return Some(best);
+    }
+
+    // 2. Exact case-insensitive match in raw adapters (e.g. tunnel/virtual explicitly named by user).
+    if let Some(best) = raw_adapters
+        .iter()
+        .filter(|a| show_all_interface || !is_hidden_adapter(a, hidden_connections))
+        .filter(|a| a.matches_name(target))
+        .max_by_key(rank)
+    {
+        return Some(best);
+    }
+
+    // 3. Driver-renumbering fallback (e.g. "Intel(R) Wi-Fi 6 AX201 160MHz" <-> "... #2"),
+    //    strictly excluding NDIS filter rows ("...-QoS Packet Scheduler-0000") and loopbacks.
+    let target_base = strip_adapter_instance_suffix(target);
+    if !target_base.is_empty() {
+        if let Some(best) = filtered
+            .iter()
+            .copied()
+            .chain(
+                raw_adapters
+                    .iter()
+                    .filter(|a| show_all_interface || !is_hidden_adapter(a, hidden_connections)),
+            )
+            .filter(|a| !a.is_filter && !a.is_loopback)
+            .filter(|a| {
+                (!a.description.is_empty()
+                    && strip_adapter_instance_suffix(&a.description)
+                        .eq_ignore_ascii_case(target_base))
+                    || (!a.friendly_name.is_empty()
+                        && strip_adapter_instance_suffix(&a.friendly_name)
+                            .eq_ignore_ascii_case(target_base))
+            })
+            .max_by_key(|a| (a.is_up, a.is_hardware, a.has_default_gateway()))
+        {
+            return Some(best);
+        }
+    }
+
+    None
+}
+
+fn pick_auto_adapter<'a>(
+    pool: &[&'a RawAdapterSnapshot],
+    all_visible: &[&'a RawAdapterSnapshot],
+    deltas: &HashMap<u64, (u64, u64)>,
+) -> Option<&'a RawAdapterSnapshot> {
+    // 1. Prefer an eligible active interface with live traffic delta in this interval.
+    if let Some(best_delta) = pool
+        .iter()
+        .copied()
         .filter_map(|a| {
             let &(d_in, d_out) = deltas.get(&a.luid)?;
             let sum = d_in.saturating_add(d_out);
-            (sum > 0).then_some((sum, a))
+            (sum > 0).then_some((a.has_default_gateway(), sum, a))
         })
-        .max_by_key(|(sum, _)| *sum)
-        .map(|(_, a)| a)
+        .max_by_key(|(gw, sum, _)| (*gw, *sum))
+        .map(|(_, _, a)| a)
     {
         return Some(best_delta);
     }
 
-    // 2. Otherwise pick the active hardware interface with highest cumulative octets (TrafficMonitorDlg::AutoSelect).
-    if let Some(best_total) = hw_up
+    // 2. Prefer an eligible active interface with a Default Gateway and/or highest cumulative octets.
+    if let Some(best_total) = pool
         .iter()
         .copied()
-        .filter(|a| Some(a.luid) != exclude_luid_when_idle)
-        .max_by_key(|a| a.bytes_recv_total.saturating_add(a.bytes_sent_total))
-        .filter(|a| a.bytes_recv_total.saturating_add(a.bytes_sent_total) > 0)
+        .filter(|a| {
+            a.has_default_gateway() || a.bytes_recv_total.saturating_add(a.bytes_sent_total) > 0
+        })
+        .max_by_key(|a| {
+            (
+                a.has_default_gateway(),
+                a.bytes_recv_total.saturating_add(a.bytes_sent_total),
+                a.link_speed_bps,
+            )
+        })
     {
         return Some(best_total);
     }
 
-    // 3. Fallback to first active hardware interface, or any up interface.
-    hw_up
-        .into_iter()
-        .next()
-        .or_else(|| candidates.iter().copied().find(|a| a.is_up && !a.is_loopback))
-        .or_else(|| candidates.first().copied())
+    // 3. Fallback to first eligible active interface, or any non-filter non-loopback up interface.
+    pool.first()
+        .copied()
+        .or_else(|| {
+            all_visible
+                .iter()
+                .copied()
+                .find(|a| a.is_up && !a.is_loopback && !a.is_filter)
+        })
+        .or_else(|| all_visible.first().copied())
+}
+
+/// Selects a better adapter after 30s of idle/trickle on `curr`.
+/// Avoids idle ping-pong: only switches if an alternate candidate has live traffic right now,
+/// or if `curr` lacks a default gateway while an alternate candidate has one.
+fn pick_failover_adapter<'a>(
+    pool: &[&'a RawAdapterSnapshot],
+    deltas: &HashMap<u64, (u64, u64)>,
+    curr: &'a RawAdapterSnapshot,
+) -> Option<&'a RawAdapterSnapshot> {
+    let curr_delta = deltas
+        .get(&curr.luid)
+        .map(|&(i, o)| i.saturating_add(o))
+        .unwrap_or(0);
+
+    if let Some(best_live) = pool
+        .iter()
+        .copied()
+        .filter(|a| a.luid != curr.luid)
+        .filter_map(|a| {
+            let &(d_in, d_out) = deltas.get(&a.luid)?;
+            let sum = d_in.saturating_add(d_out);
+            (sum > 0 && sum > curr_delta).then_some((sum, a.has_default_gateway(), a))
+        })
+        .max_by_key(|(sum, gw, _)| (*sum, *gw))
+        .map(|(_, _, a)| a)
+    {
+        return Some(best_live);
+    }
+
+    if !curr.has_default_gateway() {
+        return pool
+            .iter()
+            .copied()
+            .filter(|a| a.luid != curr.luid && a.has_default_gateway())
+            .max_by_key(|a| {
+                (
+                    a.bytes_recv_total.saturating_add(a.bytes_sent_total),
+                    a.link_speed_bps,
+                )
+            });
+    }
+
+    None
 }
 
 #[derive(Default)]
@@ -948,5 +1170,201 @@ mod tests {
         assert_eq!(s3.active_adapter_name.as_deref(), Some("All (3)"));
         assert_eq!(s3.delta_down_bytes, 5_500);
         assert_eq!(s3.delta_up_bytes, 100);
+    }
+
+    #[test]
+    fn select_all_excludes_wsl_hyperv_vpn_and_filters_but_supports_vm_fallback() {
+        let mut tracker = NetworkTracker::new();
+        let mode = AdapterSelectionMode::SelectAll;
+
+        let mut wifi = mk_adapter(9, "{WIFI}", true, true, false, 10_000_000, 2_000_000);
+        wifi.friendly_name = "Wi-Fi".into();
+        wifi.description = "Intel(R) Wi-Fi 6 AX201 160MHz".into();
+        wifi.gateways = vec!["192.168.0.1".into()];
+
+        // NDIS Lightweight filter mirroring Wi-Fi counters 1:1
+        let mut wifi_flt = wifi.clone();
+        wifi_flt.luid = 35;
+        wifi_flt.index = 35;
+        wifi_flt.is_hardware = false;
+        wifi_flt.is_filter = true;
+        wifi_flt.description = "Intel(R) Wi-Fi 6 AX201 160MHz-QoS Packet Scheduler-0000".into();
+
+        // WSL2 Hyper-V virtual switch forwarding the same downloaded bytes into WSL
+        let mut wsl_veth = mk_adapter(54, "{WSL}", false, true, false, 50_000, 800_000);
+        wsl_veth.friendly_name = "vEthernet (WSL (Hyper-V firewall))".into();
+        wsl_veth.description = "Hyper-V Virtual Ethernet Adapter #2".into();
+        wsl_veth.ipv4_addresses = vec!["172.25.0.1".into()];
+
+        // WireGuard / VPN tunnel carrying decrypted payload already counted on Wi-Fi
+        let mut vpn_tun = mk_adapter(77, "{WG}", false, true, false, 400_000, 100_000);
+        vpn_tun.interface_type = IF_TYPE_TUNNEL;
+        vpn_tun.description = "WireGuard Tunnel".into();
+        vpn_tun.ipv4_addresses = vec!["10.8.0.2".into()];
+
+        // Tick 0: baseline
+        let _ = tracker.update(
+            &[wifi.clone(), wifi_flt.clone(), wsl_veth.clone(), vpn_tun.clone()],
+            &mode,
+            true,
+            1000,
+        );
+
+        // Tick 1: 100 KB enters Wi-Fi (and is mirrored on wifi_flt, vpn_tun, and forwarded out wsl_veth)
+        wifi.bytes_recv_total += 100_000;
+        wifi.bytes_sent_total += 20_000;
+        wifi_flt.bytes_recv_total += 100_000;
+        wifi_flt.bytes_sent_total += 20_000;
+        wsl_veth.bytes_sent_total += 100_000;
+        vpn_tun.bytes_recv_total += 96_000;
+
+        let s = tracker.update(&[wifi, wifi_flt, wsl_veth, vpn_tun], &mode, true, 1000);
+        assert_eq!(s.active_adapter_name.as_deref(), Some("All (1)"));
+        assert_eq!(s.delta_down_bytes, 100_000, "must not double-count NDIS filter/VPN/WSL");
+        assert_eq!(s.delta_up_bytes, 20_000, "must not count WSL host->VM forward as upload");
+
+        // VM Guest scenario: no `is_hardware == true` NIC exists; routed guest NIC has gateway, docker0 does not.
+        let mut vm_tracker = NetworkTracker::new();
+        let mut guest_nic = mk_adapter(101, "{HV-GUEST}", false, true, false, 5_000_000, 1_000_000);
+        guest_nic.ipv4_addresses = vec!["10.0.2.15".into()];
+        guest_nic.gateways = vec!["10.0.2.2".into()];
+        guest_nic.description = "Microsoft Hyper-V Network Adapter".into();
+
+        let mut docker_br = mk_adapter(102, "{DOCKER0}", false, true, false, 900_000, 900_000);
+        docker_br.ipv4_addresses = vec!["172.17.0.1".into()];
+        docker_br.description = "Docker NAT Bridge".into();
+
+        let _ = vm_tracker.update(&[guest_nic.clone(), docker_br.clone()], &mode, false, 1000);
+        guest_nic.bytes_recv_total += 50_000;
+        guest_nic.bytes_sent_total += 10_000;
+        docker_br.bytes_sent_total += 50_000;
+        let vm_s = vm_tracker.update(&[guest_nic, docker_br], &mode, false, 1000);
+        assert_eq!(vm_s.active_adapter_name.as_deref(), Some("All (1)"));
+        assert_eq!(vm_s.delta_down_bytes, 50_000);
+        assert_eq!(vm_s.delta_up_bytes, 10_000);
+    }
+
+    #[test]
+    fn auto_select_gateway_preference_arp_trickle_failover_no_idle_pingpong_and_hw_upgrade() {
+        let mode = AdapterSelectionMode::AutoSelect;
+
+        // 1. Initial selection prefers default-gateway NIC even if unrouted NIC has higher old boot octets.
+        let mut gw_tracker = NetworkTracker::new();
+        let unrouted = mk_adapter(1, "UnroutedEth", true, true, false, 900_000_000, 100_000_000);
+        let mut routed_wifi = mk_adapter(2, "RoutedWiFi", true, true, false, 5_000_000, 1_000_000);
+        routed_wifi.gateways = vec!["192.168.1.1".into()];
+        let g0 = gw_tracker.update(&[unrouted, routed_wifi], &mode, false, 1000);
+        assert_eq!(g0.active_adapter_name.as_deref(), Some("RoutedWiFi"));
+
+        // 2. ARP/mDNS trickle (< 1 KiB/s) on idle Eth0 does NOT block 30s failover to active WiFi (>= 4 KiB/s),
+        //    AND once both go completely idle (0 B/s), AutoSelect does NOT ping-pong back and forth!
+        let mut tracker = NetworkTracker::new();
+        let mut eth = mk_adapter(1, "Eth0", true, true, false, 50_000, 50_000);
+        let mut wifi = mk_adapter(2, "WiFi", true, true, false, 10_000, 10_000);
+        let s0 = tracker.update(&[eth.clone(), wifi.clone()], &mode, false, 1000);
+        assert_eq!(s0.active_adapter_name.as_deref(), Some("Eth0"));
+
+        for sec in 1..=29 {
+            // Eth0 receives 120 B/s of ARP/mDNS broadcast trickle while WiFi transfers 32 KB/s!
+            eth.bytes_recv_total += 120;
+            wifi.bytes_recv_total += 32_768;
+            let s = tracker.update(&[eth.clone(), wifi.clone()], &mode, false, 1000);
+            assert_eq!(s.active_adapter_name.as_deref(), Some("Eth0"), "sec={sec}");
+        }
+        eth.bytes_recv_total += 120;
+        wifi.bytes_recv_total += 32_768;
+        let s30 = tracker.update(&[eth.clone(), wifi.clone()], &mode, false, 1000);
+        assert_eq!(
+            s30.active_adapter_name.as_deref(),
+            Some("WiFi"),
+            "ARP trickle must not block failover at 30s"
+        );
+        assert_eq!(s30.delta_down_bytes, 32_768);
+
+        // Now both Eth0 and WiFi sit completely idle (0 B/s) for 90 seconds -> must NOT ping-pong!
+        for _ in 0..90 {
+            let idle_s = tracker.update(&[eth.clone(), wifi.clone()], &mode, false, 1000);
+            assert_eq!(idle_s.active_adapter_name.as_deref(), Some("WiFi"));
+        }
+
+        // 3. VM non-hardware sticky selection + immediate upgrade when physical hardware NIC comes up.
+        let mut upg_tracker = NetworkTracker::new();
+        let mut vnic = mk_adapter(10, "VirtNIC", false, true, false, 20_000, 10_000);
+        vnic.ipv4_addresses = vec!["10.0.0.2".into()];
+        let mut phys = mk_adapter(20, "PhysWiFi", true, false, false, 1_000, 1_000); // Down initially
+        let u0 = upg_tracker.update(&[vnic.clone(), phys.clone()], &mode, false, 1000);
+        assert_eq!(u0.active_adapter_name.as_deref(), Some("VirtNIC"));
+
+        // VirtNIC stays sticky across ticks while physical NIC is down
+        vnic.bytes_recv_total += 4_000;
+        let u1 = upg_tracker.update(&[vnic.clone(), phys.clone()], &mode, false, 1000);
+        assert_eq!(u1.active_adapter_name.as_deref(), Some("VirtNIC"));
+        assert_eq!(u1.delta_down_bytes, 4_000);
+
+        // Physical Wi-Fi comes Up -> immediate 0 ms upgrade to PhysWiFi!
+        phys.is_up = true;
+        let u2 = upg_tracker.update(&[vnic, phys], &mode, false, 1000);
+        assert_eq!(u2.active_adapter_name.as_deref(), Some("PhysWiFi"));
+    }
+
+    #[test]
+    fn single_mode_zero_drop_switch_renumbered_driver_match_and_corrupt_spike_guard() {
+        let mut tracker = NetworkTracker::new();
+
+        // NDIS filter appears BEFORE physical NIC (exact GetIfTable2 ordering on Windows 11)
+        let mut flt = mk_adapter(35, "{FLT}", false, true, false, 5_000_000, 1_000_000);
+        flt.is_filter = true;
+        flt.friendly_name = "Wi-Fi-QoS Packet Scheduler-0000".into();
+        flt.description = "Intel(R) Wi-Fi 6 AX201 160MHz-QoS Packet Scheduler-0000".into();
+
+        // Driver update renamed physical NIC to "#2" while config still says "Intel(R) Wi-Fi 6 AX201 160MHz"
+        let mut wifi = mk_adapter(9, "{WIFI}", true, true, false, 5_000_000, 1_000_000);
+        wifi.friendly_name = "Wi-Fi".into();
+        wifi.description = "Intel(R) Wi-Fi 6 AX201 160MHz #2".into();
+
+        // Tick 0 in AutoSelect
+        let _ = tracker.update(
+            &[flt.clone(), wifi.clone()],
+            &AdapterSelectionMode::AutoSelect,
+            true,
+            1000,
+        );
+
+        // Tick 1: user switches to Single("Intel(R) Wi-Fi 6 AX201 160MHz") while 8192 bytes arrive.
+        // Must match physical "#2" (NOT the QoS filter!) AND preserve the 8192-byte delta without dropping a tick!
+        flt.bytes_recv_total += 8_192;
+        wifi.bytes_recv_total += 8_192;
+        let s1 = tracker.update(
+            &[flt.clone(), wifi.clone()],
+            &AdapterSelectionMode::Single("Intel(R) Wi-Fi 6 AX201 160MHz".into()),
+            true,
+            1000,
+        );
+        assert_eq!(
+            s1.active_adapter_name.as_deref(),
+            Some("Intel(R) Wi-Fi 6 AX201 160MHz #2")
+        );
+        assert_eq!(s1.delta_down_bytes, 8_192);
+
+        // Tick 2: buggy NDIS driver briefly reports u64::MAX on resume -> must reject without poisoning baseline!
+        let mut corrupt_wifi = wifi.clone();
+        corrupt_wifi.bytes_recv_total = u64::MAX;
+        let s_corrupt = tracker.update(
+            &[flt.clone(), corrupt_wifi],
+            &AdapterSelectionMode::Single("Wi-Fi".into()),
+            false,
+            1000,
+        );
+        assert_eq!(s_corrupt.delta_down_bytes, 0);
+
+        // Tick 3: driver returns normal counter (+4096 bytes over Tick 1) -> continues seamlessly!
+        wifi.bytes_recv_total += 4_096;
+        let s_recover = tracker.update(
+            &[flt, wifi],
+            &AdapterSelectionMode::Single("wi-fi".into()),
+            false,
+            1000,
+        );
+        assert_eq!(s_recover.delta_down_bytes, 4_096);
     }
 }

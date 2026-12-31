@@ -172,7 +172,14 @@ pub fn collect_render_items<M: TextMeasurer>(
                 let label_width = measurer.measure_text_width(&label);
                 let live_value_width = measurer.measure_text_width(&value);
                 let sample_value_width = measurer.measure_text_width(&sample_val);
-                let value_width = live_value_width.max(sample_value_width);
+                let draw_resource_graph =
+                    cfg.taskbar.show_status_bar && builtin_resource_ratio(bi, snap).is_some();
+                let bar_extra = if draw_resource_graph {
+                    ((26 * dpi + 48) / 96) + ((5 * dpi + 48) / 96)
+                } else {
+                    0
+                };
+                let value_width = live_value_width.max(sample_value_width) + bar_extra;
                 let width = (label_width + value_width).max(12);
                 out.push(PanelRenderItem {
                     id: CommonDisplayItem::BuiltIn(bi),
@@ -182,8 +189,7 @@ pub fn collect_render_items<M: TextMeasurer>(
                     value_color,
                     is_custom_draw: false,
                     is_double_line_exclusive: false,
-                    draw_resource_graph: cfg.taskbar.show_status_bar
-                        && builtin_resource_ratio(bi, snap).is_some(),
+                    draw_resource_graph,
                     resource_graph_ratio: builtin_resource_ratio(bi, snap),
                     plugin_indices: None,
                     width,

@@ -1,5 +1,6 @@
 use crate::display::{
-    DisplayItem, MemoryDisplay, MonitorSnapshot, PublicFormatSettings, SpeedUnit,
+    DisplayItem, DriveSpaceDisplay, DriveSpaceInfo, MemoryDisplay, MonitorSnapshot,
+    PublicFormatSettings, SpeedUnit,
 };
 
 /// Exact port of `CCommon::DataSizeToString(unsigned long long size, const PublicSettingData& cfg)`.
@@ -175,6 +176,51 @@ pub fn kbytes_to_string(kb_size: u64) -> String {
     }
 }
 
+/// Formats a compact GB/TB byte size for drive capacity readouts (e.g. `342 GB`, `1.2 TB`).
+pub fn format_capacity_compact(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.1} TB", b / TB)
+    } else if b >= 10.0 * GB {
+        format!("{:.0} GB", b / GB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format!("{:.0} MB", b / (1024.0 * 1024.0))
+    }
+}
+
+/// Formats a single logical drive's storage usage according to `DriveSpaceDisplay`.
+pub fn format_drive_space_value(
+    drive: &DriveSpaceInfo,
+    mode: DriveSpaceDisplay,
+    cfg: &PublicFormatSettings,
+) -> String {
+    match mode {
+        DriveSpaceDisplay::Percentage => usage_to_string(i32::from(drive.used_percent), cfg),
+        DriveSpaceDisplay::UsedTotal => {
+            const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+            const TB: f64 = GB * 1024.0;
+            if drive.total_bytes as f64 >= TB {
+                format!(
+                    "{:.1}/{:.1}T",
+                    drive.used_bytes as f64 / TB,
+                    drive.total_bytes as f64 / TB
+                )
+            } else {
+                format!(
+                    "{:.0}/{:.0}G",
+                    drive.used_bytes as f64 / GB,
+                    drive.total_bytes as f64 / GB
+                )
+            }
+        }
+        DriveSpaceDisplay::FreeSpace => format!("{} free", format_capacity_compact(drive.free_bytes)),
+    }
+}
+
 /// Exact port of `CommonDisplayItem::GetItemValueText(bool is_main_window)` for built-in items.
 pub fn format_item_value(
     item: DisplayItem,
@@ -220,6 +266,17 @@ pub fn format_item_value(
         DisplayItem::MainBoardTemp => temperature_to_string(snapshot.main_board_temperature, cfg),
         DisplayItem::CpuFreq => freq_to_string(snapshot.cpu_freq_ghz, cfg),
         DisplayItem::TodayTraffic => kbytes_to_string(snapshot.today_total_bytes() / 1024),
+        DisplayItem::DriveSpace => {
+            if let Some(d) = snapshot.drives.first() {
+                format!(
+                    "{} {}",
+                    d.mount,
+                    format_drive_space_value(d, DriveSpaceDisplay::Percentage, cfg)
+                )
+            } else {
+                "--".to_string()
+            }
+        }
     }
 }
 
@@ -245,6 +302,7 @@ pub fn sample_value_text(
             | DisplayItem::MainBoardTemp => "40 °C",
             DisplayItem::CpuFreq => "1.0 GHz",
             DisplayItem::GpuUsage | DisplayItem::HddUsage => "99",
+            DisplayItem::DriveSpace => "C: 72%",
         }
         .to_string();
     }
@@ -318,6 +376,7 @@ pub fn sample_value_text(
                 "999.99MB".to_string()
             }
         }
+        DisplayItem::DriveSpace => "C: 100%".to_string(),
     }
 }
 
@@ -333,7 +392,7 @@ mod tests {
         assert_eq!(format_speed(1024 * 500, &cfg), "500.0 KB/s");
         assert_eq!(format_speed(1024 * 1024 * 12, &cfg), "12.00 MB/s");
 
-        // Short mode + space (D:\TrafficMonitor\config.ini taskbar style)
+        // Short mode + space (legacy TrafficMonitor config.ini taskbar style)
         cfg.speed_short_mode = true;
         assert_eq!(format_speed(1024 * 5, &cfg), "5.0 K/s");
         assert_eq!(format_speed(1024 * 500, &cfg), "500 K/s");

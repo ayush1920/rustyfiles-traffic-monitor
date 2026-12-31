@@ -1,0 +1,16 @@
+[package]
+name = "tm-xfce"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "trafficmonitor"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os="linux")'.dependencies]
+tm-app = { path = "../tm-app" }
+tm-config.workspace = true
+tm-engine = { path = "../tm-engine" }
+serde_json.workspace = true

@@ -97,8 +97,7 @@ impl LookConfig {
     }
 
     pub fn secondary_text_color_ref(&self) -> Option<ColorRef> {
-        parse_hex_rgba(&self.colors.text_secondary)
-            .map(|[r, g, b, _]| ColorRef::from_rgb(r, g, b))
+        parse_hex_rgba(&self.colors.text_secondary).map(|[r, g, b, _]| ColorRef::from_rgb(r, g, b))
     }
 
     pub fn accent_color_ref(&self) -> Option<ColorRef> {
@@ -137,6 +136,16 @@ pub fn resolve_look_path(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = exe_dir?;
     // Executable lives in <addons_root>/<addon_id>/<version>/rustyfiles-traffic-monitor.exe
     let candidate = dir.parent()?.parent()?.join("look.json");
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return Some(
+            PathBuf::from(base)
+                .join("rustyfiles-addons")
+                .join("look.json"),
+        );
+    }
     Some(candidate)
 }
 
@@ -194,7 +203,13 @@ mod tests {
                 surface: 15,
             })
         );
-        assert_eq!(parse_hex_rgba(&look.colors.window), Some([0x20, 0x20, 0x20, 0x80]));
-        assert_eq!(look.accent_color_ref(), Some(ColorRef::from_rgb(0x60, 0xCD, 0xFF)));
+        assert_eq!(
+            parse_hex_rgba(&look.colors.window),
+            Some([0x20, 0x20, 0x20, 0x80])
+        );
+        assert_eq!(
+            look.accent_color_ref(),
+            Some(ColorRef::from_rgb(0x60, 0xCD, 0xFF))
+        );
     }
 }

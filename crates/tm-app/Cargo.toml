@@ -21,27 +21,45 @@ path = "../../tests/workspace_integration.rs"
 name = "challenger_probes"
 path = "../../tests/challenger_probes.rs"
 
+[[test]]
+name = "ui_e2e"
+path = "../../tests/ui_e2e.rs"
+
 [dependencies]
 tm-core.workspace = true
 tm-config.workspace = true
 tm-metrics.workspace = true
-tm-plugin-host.workspace = true
-rf-glass.workspace = true
+tm-engine = { path = "../tm-engine" }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.3"
+tm-plugin-host.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Foundation_Numerics",
     "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

@@ -5,19 +5,19 @@ use std::path::Path;
 use tm_core::{ColorRef, FontInfo, SkinAlignment};
 use tm_plugin_host::recover_dual_pass_bgra;
 use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
-    CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC,
-    DeleteObject, DrawTextW, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, GdiFlush, GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, FF_DONTCARE, GdiFlush, GetTextExtentPoint32W, HBITMAP, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
     BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromFile,
     GdipDisposeImage, GdipGetImageHeight, GdipGetImageWidth, GdiplusShutdown, GdiplusStartup,
     GdiplusStartupInput, GpBitmap, GpImage, ImageLockModeRead, Rect as GpRect,
 };
-use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, HICON, ICONINFO, ULW_ALPHA, UpdateLayeredWindow,
 };
@@ -104,7 +104,11 @@ pub fn load_image_premul_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
             } else {
                 (data.Scan0 as *const u8).add((h as usize - 1 - row) * stride)
             };
-            std::ptr::copy_nonoverlapping(src_ptr, out.as_mut_ptr().add(row * row_bytes), row_bytes);
+            std::ptr::copy_nonoverlapping(
+                src_ptr,
+                out.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
+            );
         }
         let _ = GdipBitmapUnlockBits(bmp, &mut data);
         let _ = GdipDisposeImage(img);
@@ -113,6 +117,17 @@ pub fn load_image_premul_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
 }
 
 pub fn create_font_for_dpi(font: &FontInfo, dpi: i32) -> HFONT {
+    create_gdi_font(font, dpi, ANTIALIASED_QUALITY)
+}
+
+pub fn create_control_font(font: &FontInfo, dpi: i32) -> HFONT {
+    create_gdi_font(font, dpi, windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY)
+}
+fn create_gdi_font(
+    font: &FontInfo,
+    dpi: i32,
+    quality: windows::Win32::Graphics::Gdi::FONT_QUALITY,
+) -> HFONT {
     let pt = font.size.max(6);
     let height = -((pt * dpi.max(96)) / 72);
     let weight = if font.bold { 700 } else { 400 };
@@ -134,7 +149,7 @@ pub fn create_font_for_dpi(font: &FontInfo, dpi: i32) -> HFONT {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
+            quality,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             PCWSTR(name_w.as_ptr()),
         )
@@ -255,6 +270,10 @@ impl LayeredSurface {
         }
     }
 
+    pub fn hdc(&self) -> HDC {
+        self.hdc
+    }
+
     pub fn byte_len(&self) -> usize {
         (self.width as usize) * (self.height as usize) * 4
     }
@@ -277,6 +296,21 @@ impl LayeredSurface {
         let count = (self.width as usize) * (self.height as usize);
         let slice = unsafe { std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), count) };
         slice.fill(word);
+    }
+
+    /// Fills the entire surface with a premultiplied BGRA color `(r, g, b, a)`.
+    /// When `a == 0`, clears to `0x0000_0000` (transparent pass-through for native Windows 11 Mica).
+    pub fn clear_premul_rgba(&self, r: u8, g: u8, b: u8, a: u8) {
+        if a == 0 {
+            self.fill_word(0);
+            return;
+        }
+        let a32 = u32::from(a);
+        let pr = (u32::from(r) * a32 + 127) / 255;
+        let pg = (u32::from(g) * a32 + 127) / 255;
+        let pb = (u32::from(b) * a32 + 127) / 255;
+        let word = (a32 << 24) | (pr << 16) | (pg << 8) | pb;
+        self.fill_word(word);
     }
 
     /// Primes the surface with transparent black at `min_alpha` (e.g. `0x0100_0000`)
@@ -393,6 +427,82 @@ impl LayeredSurface {
         }
     }
 
+    /// Draws an anti-aliased rounded rectangle filled with `color` and `alpha` (0..255).
+    pub fn fill_round_rect_rgba(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        color: ColorRef,
+        alpha: u8,
+    ) {
+        if w <= 0 || h <= 0 || alpha == 0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (w.min(h) as f32) * 0.5);
+        if r <= 0.5 {
+            self.fill_rect_rgba(x, y, w, h, color, alpha);
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width);
+        let y1 = (y + h).min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let fx0 = x as f32;
+        let fy0 = y as f32;
+        let fx1 = (x + w) as f32;
+        let fy1 = (y + h) as f32;
+        let dst_w = self.width as usize;
+        let dst = self.pixels_mut();
+        for py in y0..y1 {
+            let cy = py as f32 + 0.5;
+            let dy = if cy < fy0 + r {
+                (fy0 + r) - cy
+            } else if cy > fy1 - r {
+                cy - (fy1 - r)
+            } else {
+                0.0
+            };
+            for px in x0..x1 {
+                let cx = px as f32 + 0.5;
+                let dx = if cx < fx0 + r {
+                    (fx0 + r) - cx
+                } else if cx > fx1 - r {
+                    cx - (fx1 - r)
+                } else {
+                    0.0
+                };
+                let cov = if dx > 0.0 && dy > 0.0 {
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    (r + 0.5 - dist).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let sa = ((alpha as f32) * cov).round() as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let sb = ((color.b() as u32) * sa + 127) / 255;
+                let sg = ((color.g() as u32) * sa + 127) / 255;
+                let sr = ((color.r() as u32) * sa + 127) / 255;
+                let inv = 255 - sa;
+                let di = ((py as usize) * dst_w + (px as usize)) * 4;
+                dst[di] = (sb + (dst[di] as u32 * inv + 127) / 255).min(255) as u8;
+                dst[di + 1] = (sg + (dst[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                dst[di + 2] = (sr + (dst[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                dst[di + 3] = (sa + (dst[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+
     pub fn fill_rect_rgba(&mut self, x: i32, y: i32, w: i32, h: i32, color: ColorRef, alpha: u8) {
         if w <= 0 || h <= 0 || alpha == 0 {
             return;
@@ -484,12 +594,7 @@ impl LayeredSurface {
                     bottom: h,
                 };
                 let wide_len = wide.len() - 1;
-                let _ = DrawTextW(
-                    surf.hdc,
-                    &mut wide[..wide_len],
-                    &mut r,
-                    flags,
-                );
+                let _ = DrawTextW(surf.hdc, &mut wide[..wide_len], &mut r, flags);
                 let _ = SelectObject(surf.hdc, old_f);
             }
         }

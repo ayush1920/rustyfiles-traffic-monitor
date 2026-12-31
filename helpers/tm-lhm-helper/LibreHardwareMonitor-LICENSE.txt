@@ -1,0 +1,9 @@
+LibreHardwareMonitorLib (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
+is licensed under the Mozilla Public License 2.0 (MPL-2.0):
+https://www.mozilla.org/en-US/MPL/2.0/
+
+TrafficMonitor invokes LibreHardwareMonitorLib.dll in an isolated helper process
+(tm-lhm-helper.exe) to read Windows hardware temperature sensors (CPU, GPU,
+storage, and motherboard). You may replace LibreHardwareMonitorLib.dll with any
+compatible upstream release (including PawnIO-based v0.9.5+ builds) or switch
+Sensor Backend to "Native" in Settings -> System to operate without it.

@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     GetTextColor, HDC, HFONT, HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RenderedBitmap {
     pub width: i32,
     pub height: i32,

@@ -1,3 +1,4 @@
+#![cfg(windows)]
 //! Milestone 3: `ITMPlugin` / `IPluginItem` / `ITrafficMonitor` / `IPluginDrawer` C++ ABI host
 //! and dual-pass GDI/GDI+ DIB renderer.
 

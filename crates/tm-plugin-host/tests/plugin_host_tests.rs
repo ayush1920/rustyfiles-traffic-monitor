@@ -1,3 +1,4 @@
+#![cfg(windows)]
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -493,50 +494,10 @@ static MOCK_PLUGIN_VTBL: ITMPluginVTable = ITMPluginVTable {
     on_initialize: mock_plugin_on_init,
 };
 
-#[test]
-fn mock_cpp_vtable_host_lifecycle_and_dual_pass_render() {
-    let temp_dir = std::env::temp_dir().join(format!("tm_plugin_mock_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    let notifications: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let notify_clone = Arc::clone(&notifications);
-
-    let host_cfg = PluginHostConfig {
-        config_dir: temp_dir.clone(),
-        taskbar_dpi: 144,
-        theme_color: 0x0011_2233,
-        on_notify: Some(Arc::new(move |msg| {
-            notify_clone.lock().unwrap().push(msg.to_string());
-        })),
-        on_string_res: Some(Arc::new(|key, _sec| {
-            if key == "HELLO_KEY" {
-                Some("Hello Localized".to_string())
-            } else {
-                None
-            }
-        })),
-        ..Default::default()
-    };
-
-    let ext = ExtendedInfoSettings {
-        label_text_color: ColorRef::from_rgb(10, 20, 30),
-        value_text_color: ColorRef::from_rgb(200, 210, 220),
-        taskbar_wnd_net_speed_width: 4,
-        ..Default::default()
-    };
-
-    let mut mgr = PluginManager::new(host_cfg, ext);
-    mgr.shared_state().update_snapshot(MonitorSnapshot {
-        up_speed_bps: 2048,
-        today_up_bytes: 5 * 1024 * 1024,
-        today_down_bytes: 12 * 1024 * 1024,
-        cpu_freq_ghz: 4.75,
-        ..Default::default()
-    });
-
-    let mut mock = Box::new(MockPlugin {
+fn mock_plugin(api_version:i32)->Box<MockPlugin>{
+    Box::new(MockPlugin {
         vptr: &MOCK_PLUGIN_VTBL,
-        api_version: 8,
+        api_version,
         item_gdi: Box::new(MockItem {
             vptr: &MOCK_ITEM_VTBL,
             id_w: to_wide_null("mock_gdi"),
@@ -581,7 +542,57 @@ fn mock_cpp_vtable_host_lifecycle_and_dual_pass_render() {
         info_ver_w: to_wide_null("1.2.3"),
         cmd0_w: to_wide_null("Refresh"),
         cmd1_w: to_wide_null("Toggle"),
+    })
+}
+
+#[allow(dead_code)]
+pub fn fixture_plugin()->*mut ITMPluginRaw {
+    // API 6 skips OnInitialize checks specific to the in-process harness.
+    Box::into_raw(mock_plugin(6)).cast()
+}
+
+#[test]
+fn mock_cpp_vtable_host_lifecycle_and_dual_pass_render() {
+    let temp_dir = std::env::temp_dir().join(format!("tm_plugin_mock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let notifications: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let notify_clone = Arc::clone(&notifications);
+
+    let host_cfg = PluginHostConfig {
+        config_dir: temp_dir.clone(),
+        taskbar_dpi: 144,
+        theme_color: 0x0011_2233,
+        on_notify: Some(Arc::new(move |msg| {
+            notify_clone.lock().unwrap().push(msg.to_string());
+        })),
+        on_string_res: Some(Arc::new(|key, _sec| {
+            if key == "HELLO_KEY" {
+                Some("Hello Localized".to_string())
+            } else {
+                None
+            }
+        })),
+        ..Default::default()
+    };
+
+    let ext = ExtendedInfoSettings {
+        label_text_color: ColorRef::from_rgb(10, 20, 30),
+        value_text_color: ColorRef::from_rgb(200, 210, 220),
+        taskbar_wnd_net_speed_width: 4,
+        ..Default::default()
+    };
+
+    let mut mgr = PluginManager::new(host_cfg, ext);
+    mgr.shared_state().update_snapshot(MonitorSnapshot {
+        up_speed_bps: 2048,
+        today_up_bytes: 5 * 1024 * 1024,
+        today_down_bytes: 12 * 1024 * 1024,
+        cpu_freq_ghz: 4.75,
+        ..Default::default()
     });
+
+    let mut mock = mock_plugin(8);
 
     let raw_ptr = (&mut *mock as *mut MockPlugin).cast::<ITMPluginRaw>();
     let idx = unsafe { mgr.register_mock_plugin("MockPlugin.dll", raw_ptr) }.unwrap();
@@ -735,7 +746,10 @@ fn mock_cpp_vtable_host_lifecycle_and_dual_pass_render() {
 
 #[test]
 fn live_antigravity_plugin_integration() {
-    let dll_path = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.dll");
+    let Some(dll_env) = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL") else {
+        return;
+    };
+    let dll_path = std::path::PathBuf::from(dll_env);
     if !dll_path.exists() {
         eprintln!("Skipping live_antigravity_plugin_integration: DLL not found at {:?}", dll_path);
         return;
@@ -760,7 +774,7 @@ fn live_antigravity_plugin_integration() {
 
     let mut mgr = PluginManager::new(host_cfg, ext);
     let idx = mgr
-        .load_plugin_file(dll_path)
+        .load_plugin_file(&dll_path)
         .expect("AntigravityPlugin.dll should load cleanly");
     assert_eq!(idx, 0);
     assert!(temp_dir.join("plugins").is_dir());
@@ -874,7 +888,10 @@ fn live_antigravity_plugin_integration() {
 
 #[test]
 fn live_antigravity_unload_and_drop_keeps_worker_threads_safe() {
-    let dll_path = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.dll");
+    let Some(dll_env) = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL") else {
+        return;
+    };
+    let dll_path = std::path::PathBuf::from(dll_env);
     if !dll_path.exists() {
         eprintln!(
             "Skipping live_antigravity_unload_and_drop_keeps_worker_threads_safe: DLL not found at {:?}",
@@ -910,7 +927,7 @@ fn live_antigravity_unload_and_drop_keeps_worker_threads_safe() {
         ExtendedInfoSettings::default(),
     );
     let idx = mgr
-        .load_plugin_file(dll_path)
+        .load_plugin_file(&dll_path)
         .expect("AntigravityPlugin.dll should load cleanly");
     assert_eq!(mgr.plugin(idx).unwrap().state, PluginState::Loaded);
     mgr.poll_all(&snap);
@@ -933,7 +950,7 @@ fn live_antigravity_unload_and_drop_keeps_worker_threads_safe() {
         ExtendedInfoSettings::default(),
     );
     let idx2 = mgr2
-        .load_plugin_file(dll_path)
+        .load_plugin_file(&dll_path)
         .expect("AntigravityPlugin.dll should reload cleanly after unload/drop");
     mgr2.poll_all(&snap);
     let plugin2 = mgr2.plugin(idx2).expect("reloaded plugin");

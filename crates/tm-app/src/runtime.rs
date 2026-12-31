@@ -5,7 +5,6 @@ use crate::events::{
     WM_APP_METRICS_UPDATE, WM_APP_PLUGIN_NOTIFY, WM_APP_TRAY_CALLBACK, WM_APP_UI_EVENT,
     drain_ui_events, set_coordinator_hwnd,
 };
-use crate::floating_wnd::FloatingWindow;
 use crate::gdi_util::GdiplusGuard;
 use crate::ipc::{
     IpcCommand, SingleInstanceGuard, decode_wm_copydata, find_running_ipc_window,
@@ -17,9 +16,11 @@ use crate::panel_wnd::DetachedPanelWindow;
 use crate::tooltip_wnd::TooltipWindow;
 use crate::tray::TrayIcon;
 use crate::ui_dialogs::{
-    open_or_focus_connection_details, open_or_focus_history, open_or_focus_settings,
-    open_plugin_details_dialog, refresh_settings_from_config, set_settings_status,
-    settings_hwnd_if_open, take_settings_draft, update_connection_details, update_history_window,
+    close_all_dialogs, open_or_focus_connection_details, open_or_focus_history,
+    open_or_focus_settings, open_plugin_details_dialog, refresh_secondary_appearance,
+    refresh_settings_from_config, set_settings_status, settings_hwnd_if_open, take_settings_draft,
+    update_connection_details, update_history_window, update_settings_live_snapshot,
+    update_settings_provider_state, update_settings_sensor_metadata,
 };
 use chrono::Local;
 use serde::Serialize;
@@ -28,6 +29,7 @@ use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tm_config::{
@@ -35,9 +37,7 @@ use tm_config::{
     import_traffic_monitor_ini, resolve_config_dir, resolve_dock_state_path, resolve_look_path,
     sync_plugin_display_str_ini,
 };
-use tm_core::{
-    DoubleClickAction, HistoryTrafficFile, format_speed, usage_to_string,
-};
+use tm_core::{DoubleClickAction, HistoryTrafficFile, format_speed, usage_to_string};
 use tm_metrics::{MetricsConfig, MetricsPoller, MetricsUpdate};
 use tm_plugin_host::{
     ExtendedInfoSettings, MouseEventFlag, MouseEventType, OptionReturn, PluginManager,
@@ -50,15 +50,15 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
-    WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_POPUP,
+    WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 const TIMER_PLACEMENT_ID: usize = 1;
 const TIMER_HISTORY_SAVE_ID: usize = 2;
 const TIMER_HEADLESS_SMOKE_ID: usize = 3;
-const TEN_MIB: u64 = 10 * 1024 * 1024;
+const AUTOSAVE_THRESHOLD_BYTES: u64 = 64 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Serialize)]
@@ -69,6 +69,12 @@ struct RuntimeSmokeStatus {
     active_adapter: Option<String>,
     cpu_usage: i32,
     memory_usage: i32,
+    cpu_temperature: f32,
+    gpu_temperature: f32,
+    hdd_temperature: f32,
+    main_board_temperature: f32,
+    cpu_sensors_count: usize,
+    sensor_backend: String,
     plugins_loaded: Vec<String>,
     plugin_items_count: usize,
 }
@@ -82,6 +88,7 @@ struct SharedQueues {
 thread_local! {
     static SHARED_QUEUES_PTR: RefCell<Option<Arc<SharedQueues>>> = const { RefCell::new(None) };
     static COORD_HWND_FOR_HOOK: RefCell<HWND> = RefCell::new(HWND::default());
+    static ENDSESSION_HISTORY_FLUSH: RefCell<Option<(PathBuf, Rc<RefCell<HistoryTrafficFile>>)>> = const { RefCell::new(None) };
 }
 
 fn post_to_coord(msg: u32) {
@@ -128,14 +135,20 @@ fn apply_theme_override(look: &mut LookConfig, theme: Option<&str>) {
 
 fn is_windows_light_theme() -> bool {
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegQueryValueExW, RegOpenKeyExW,
+        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
     };
     let sub = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let val = to_wide_null("AppsUseLightTheme");
     unsafe {
         let mut hkey = Default::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), Some(0), KEY_READ, &mut hkey)
-            .is_err()
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
         {
             return false;
         }
@@ -176,7 +189,11 @@ fn load_or_import_initial_config(
     }
 
     let mut cfg = AppConfig::default();
-    let candidates = detect_legacy_ini_candidates();
+    let candidates = if std::env::args_os().any(|a| a == "--isolated") {
+        Vec::new()
+    } else {
+        detect_legacy_ini_candidates()
+    };
     if let Some(ini_path) = candidates.first() {
         if let Ok(imported) = import_traffic_monitor_ini(ini_path) {
             cfg = imported;
@@ -208,15 +225,18 @@ struct AppController {
     look_path: Option<PathBuf>,
     dock_path: Option<PathBuf>,
     cli_theme: Option<String>,
+    bridge: crate::bridge::Bridge,
+    last_attachment: Option<(u8, u32, bool)>,
+    providers: tm_engine::Worker,
+    watcher: Option<ConfigFileWatcher>,
     cfg: AppConfig,
     look: LookConfig,
     dock_state: Option<DockState>,
-    history: HistoryTrafficFile,
+    history: Rc<RefCell<HistoryTrafficFile>>,
     plugins: PluginManager,
     latest_metrics: MetricsUpdate,
     poller: MetricsPoller,
     panel: Option<DetachedPanelWindow>,
-    floating: Option<FloatingWindow>,
     tooltip: Option<TooltipWindow>,
     tray: TrayIcon,
     coord_hwnd: HWND,
@@ -224,29 +244,39 @@ struct AppController {
     write_status_file: bool,
     config_dirty: bool,
     hover_on_panel: bool,
-    hover_on_floating: bool,
+    appearance_preview: Option<(tm_config::AppearanceConfig, i32)>,
 }
 
 impl AppController {
+    fn display_cfg(&self) -> std::borrow::Cow<'_, AppConfig> {
+        if let Some((ref app, radius)) = self.appearance_preview {
+            let mut c = self.cfg.clone();
+            c.appearance = app.clone();
+            c.panel.corner_radius = radius;
+            std::borrow::Cow::Owned(c)
+        } else {
+            std::borrow::Cow::Borrowed(&self.cfg)
+        }
+    }
     fn own_hwnds(&self) -> Vec<isize> {
         let mut v = vec![self.coord_hwnd.0 as isize];
         if let Some(ref p) = self.panel {
             v.push(p.hwnd().0 as isize);
             v.push(p.backdrop_hwnd().0 as isize);
         }
-        if let Some(ref f) = self.floating {
-            v.push(f.hwnd().0 as isize);
-        }
         v
     }
 
     fn reload_look(&mut self) {
-        let mut look = self
+        let Some(look) = self
             .look_path
             .as_deref()
             .and_then(|p| LookConfig::load(p).ok())
-            .unwrap_or_default();
-        apply_theme_override(&mut look, self.cli_theme.as_deref());
+        else {
+            apply_theme_override(&mut self.look, self.cli_theme.as_deref());
+            return;
+        };
+        self.cfg.general.language = look.language.clone();
         self.look = look;
         if let Some(accent) = self.look.accent_color_ref() {
             self.plugins.update_theme_color(accent);
@@ -267,16 +297,24 @@ impl AppController {
         self.render_panel();
     }
 
-    fn on_metrics_update(&mut self, upd: MetricsUpdate) {
+    fn on_metrics_update(&mut self, mut upd: MetricsUpdate) {
         self.metrics_ticks += 1;
-        let rolled = self.history.add_today_traffic_bytes(
-            upd.delta_up_bytes,
-            upd.delta_down_bytes,
-            Local::now().date_naive(),
-        );
-        if rolled {
-            let _ = self.history.save(&self.history_dat_path);
-        }
+        let (rolled, today_up, today_down) = {
+            let mut hist = self.history.borrow_mut();
+            let rolled = hist.add_today_traffic_bytes(
+                upd.delta_up_bytes,
+                upd.delta_down_bytes,
+                upd.sample_date,
+            );
+            if rolled {
+                let _ = hist.save(&self.history_dat_path);
+            }
+            (rolled, hist.today_up_bytes(), hist.today_down_bytes())
+        };
+        let _ = rolled;
+        // Keep HUD, Rich Tooltip, Floating Window, and Plugin Host byte-identical with HistoryTrafficFile.
+        upd.snapshot.today_up_bytes = today_up;
+        upd.snapshot.today_down_bytes = today_down;
 
         if let Some(ref mut p) = self.panel {
             p.push_speed_sample(upd.snapshot.up_speed_bps, upd.snapshot.down_speed_bps);
@@ -286,12 +324,34 @@ impl AppController {
             self.tray.show_balloon(&alert.title, &alert.message);
         }
 
+        self.plugins
+            .poll_helpers(&upd.snapshot, self.look.is_dark());
         self.plugins.poll_all(&upd.snapshot);
         self.latest_metrics = upd;
 
         self.render_all();
         update_connection_details(&self.latest_metrics.connection_details);
-        update_history_window(&self.history);
+        update_history_window(&self.history.borrow());
+        update_settings_live_snapshot(&self.latest_metrics.snapshot);
+        update_settings_sensor_metadata(
+            &self.latest_metrics.cpu_sensor_names,
+            &self.latest_metrics.disk_names,
+            &self.latest_metrics.sensor_backend,
+        );
+        update_settings_provider_state(&self.providers.live_statuses(), &self.providers.cells());
+        if self.hover_on_panel {
+            let dcfg = self.display_cfg().into_owned();
+            let eff_look = dcfg.effective_look(&self.look);
+            if let Some(ref mut tip) = self.tooltip {
+                tip.refresh_if_visible(
+                    &dcfg,
+                    &eff_look,
+                    &self.latest_metrics.snapshot,
+                    &self.plugins,
+                    &self.providers.cells(),
+                );
+            }
+        }
 
         if self.write_status_file {
             self.write_runtime_status();
@@ -319,6 +379,12 @@ impl AppController {
             active_adapter: self.latest_metrics.snapshot.active_adapter_name.clone(),
             cpu_usage: self.latest_metrics.snapshot.cpu_usage,
             memory_usage: self.latest_metrics.snapshot.memory_usage,
+            cpu_temperature: self.latest_metrics.snapshot.cpu_temperature,
+            gpu_temperature: self.latest_metrics.snapshot.gpu_temperature,
+            hdd_temperature: self.latest_metrics.snapshot.hdd_temperature,
+            main_board_temperature: self.latest_metrics.snapshot.main_board_temperature,
+            cpu_sensors_count: self.latest_metrics.cpu_sensor_names.len(),
+            sensor_backend: self.latest_metrics.sensor_backend.clone(),
             plugins_loaded: loaded_plugins,
             plugin_items_count: self.plugins.all_items().len(),
         };
@@ -333,29 +399,79 @@ impl AppController {
 
     fn render_panel(&mut self) {
         let own = self.own_hwnds();
-        if let Some(ref mut panel) = self.panel {
-            panel.update_and_render(
-                &self.cfg,
-                &self.look,
-                self.dock_state.as_ref(),
-                &self.latest_metrics.snapshot,
-                &self.plugins,
-                &own,
-            );
+        let mut extras = self.providers.cells();
+        let cells = extras
+            .iter()
+            .flat_map(|(v, _)| v.clone())
+            .collect::<Vec<_>>();
+        for (_, _, item) in self.plugins.all_items() {
+            if self
+                .cfg
+                .taskbar
+                .plugin_display_items
+                .iter()
+                .any(|id| id == item.id())
+            {
+                let value = item.value_text();
+                if !value.is_empty() && !value.contains('@') {
+                    extras.push((
+                        vec![tm_engine::Cell {
+                            label: item.label_text(),
+                            value,
+                            ..Default::default()
+                        }],
+                        String::new(),
+                    ));
+                }
+            }
         }
-    }
-
-    fn render_floating(&mut self) {
-        let own = self.own_hwnds();
-        if let Some(ref mut flt) = self.floating {
-            flt.update_and_render(
-                &self.config_dir,
-                &self.cfg,
-                &self.look,
-                &self.latest_metrics.snapshot,
-                &self.plugins,
-                &own,
-            );
+        let frame = tm_engine::frame(&self.cfg, &self.latest_metrics.snapshot, &extras);
+        let wants_dock = self.cfg.taskbar.show_taskbar_wnd
+            && self.cfg.panel.enable_dock
+            && self.cfg.panel.slot > 0
+            && self.cfg.panel.edge == "auto";
+        let attached = self.bridge.submit(
+            self.look_path.as_deref().and_then(Path::parent),
+            &frame,
+            wants_dock,
+        );
+        let status = (frame.slot, frame.monitor, attached);
+        if self.last_attachment != Some(status) {
+            let path = self.config_dir.join("dock-status.json");
+            let tmp = self.config_dir.join("dock-status.json.tmp");
+            let body = serde_json::json!({"pid":std::process::id(),"slot":frame.slot,"monitor":frame.monitor,"attached":attached});
+            if std::fs::write(&tmp, body.to_string()).is_ok() && std::fs::rename(tmp, path).is_ok()
+            {
+                self.last_attachment = Some(status);
+            }
+        }
+        if self.panel.is_some() {
+            if attached && !self.cfg.panel.enable_standalone {
+                if let Some(ref mut panel) = self.panel {
+                    panel.hide();
+                }
+                return;
+            }
+            let mut dcfg = self.display_cfg().into_owned();
+            // When running on stock rustyfiles (no Dock host pipe ack), fall back to the standalone HUD
+            // so users installing from the Add-on Store see the monitor immediately.
+            if wants_dock && !attached {
+                dcfg.panel.enable_standalone = true;
+            }
+            let eff_look = dcfg.effective_look(&self.look);
+            if let Some(ref mut panel) = self.panel {
+                panel.update_and_render(
+                    &self.config_dir,
+                    &dcfg,
+                    &eff_look,
+                    self.dock_state.as_ref(),
+                    &self.latest_metrics.snapshot,
+                    &self.plugins,
+                    &own,
+                    &cells,
+                    &frame,
+                );
+            }
         }
     }
 
@@ -370,13 +486,16 @@ impl AppController {
             usage_to_string(snap.memory_usage, fmt),
         );
         let active = snap.up_speed_bps > 0 || snap.down_speed_bps > 0;
-        self.tray
-            .sync(self.cfg.general.show_notify_icon, self.look.is_dark(), active, &tip);
+        self.tray.sync(
+            self.cfg.general.show_notify_icon,
+            self.look.is_dark(),
+            active,
+            &tip,
+        );
     }
 
     fn render_all(&mut self) {
         self.render_panel();
-        self.render_floating();
         self.sync_tray();
     }
 
@@ -392,9 +511,11 @@ impl AppController {
     }
 
     fn apply_updated_config(&mut self, new_cfg: AppConfig) {
+        self.appearance_preview = None;
         let prev_autorun = self.cfg.general.auto_run;
         let prev_sched = self.cfg.general.auto_run_by_task_scheduler;
         self.cfg = new_cfg;
+        self.providers.reconfigure(&self.cfg.providers);
         self.cfg.normalize();
 
         if self.cfg.general.auto_run != prev_autorun {
@@ -415,29 +536,49 @@ impl AppController {
             .push_extended_info(build_extended_info(&self.cfg, &self.look));
         if let Some(ref mut p) = self.panel {
             p.force_backdrop_refresh();
-        }
-        if let Some(ref mut f) = self.floating {
-            f.invalidate_skin_cache();
+            p.invalidate_skin_cache();
         }
         self.persist_config();
+        refresh_secondary_appearance(&self.cfg, &self.look);
         self.render_all();
     }
 
     fn run_double_click_action(&mut self, action: DoubleClickAction, custom_exe: &str) {
         match action {
             DoubleClickAction::ConnectionInfo => {
-                open_or_focus_connection_details(&self.latest_metrics.connection_details, &self.look);
+                open_or_focus_connection_details(
+                    &self.latest_metrics.connection_details,
+                    &self.cfg,
+                    &self.look,
+                );
             }
             DoubleClickAction::HistoryTraffic => {
-                open_or_focus_history(&self.history, &self.cfg, &self.look);
+                open_or_focus_history(&self.history.borrow(), &self.cfg, &self.look);
             }
             DoubleClickAction::ShowMoreInfo => {
-                self.cfg.main_wnd.show_more_info = !self.cfg.main_wnd.show_more_info;
+                let next = !self.cfg.panel.show_more_info;
+                self.cfg.panel.show_more_info = next;
+                self.cfg.main_wnd.show_more_info = next;
                 self.persist_config();
-                self.render_floating();
+                self.render_panel();
             }
             DoubleClickAction::Options => {
-                open_or_focus_settings(&self.config_dir, &self.cfg, &self.look, &self.plugins);
+                open_or_focus_settings(
+                    &self.config_dir,
+                    &self.cfg,
+                    &self.look,
+                    &self.plugins,
+                    &self.latest_metrics.snapshot.adapters,
+                );
+                update_settings_sensor_metadata(
+                    &self.latest_metrics.cpu_sensor_names,
+                    &self.latest_metrics.disk_names,
+                    &self.latest_metrics.sensor_backend,
+                );
+                update_settings_provider_state(
+                    &self.providers.live_statuses(),
+                    &self.providers.cells(),
+                );
             }
             DoubleClickAction::TaskManager => {
                 let _ = Command::new(r"C:\Windows\System32\Taskmgr.exe")
@@ -456,6 +597,35 @@ impl AppController {
     fn execute_menu_action(&mut self, action: MenuAction, owner_hwnd: HWND) {
         match action {
             MenuAction::None => {}
+            MenuAction::Quota(id) => {
+                if id == 0 {
+                    self.providers.refresh();
+                    return;
+                }
+                let i = (id / 32) as usize;
+                let Some(o) = self.cfg.providers.options.get_mut(i) else {
+                    return;
+                };
+                let s = &mut self.cfg.providers.sources[i];
+                match id % 32 {
+                    1 => s.enabled = !s.enabled,
+                    2 => s.show_icon = !s.show_icon,
+                    3 => o.smart_mode = !o.smart_mode,
+                    4 => o.hide_weekly = !o.hide_weekly,
+                    5 => o.hide_reset = !o.hide_reset,
+                    6 => o.short_reset = !o.short_reset,
+                    7 => o.hide_labels = !o.hide_labels,
+                    8 => o.hide_percent = !o.hide_percent,
+                    9 => o.count_up = !o.count_up,
+                    10 => o.show_amounts = !o.show_amounts,
+                    11 => o.show_overage = !o.show_overage,
+                    12 => o.two_lines = !o.two_lines,
+                    13 => o.hide_monthly = !o.hide_monthly,
+                    n @ 16..=20 => o.style = (n - 16) as u8,
+                    _ => return,
+                }
+                self.apply_updated_config(self.cfg.clone());
+            }
             MenuAction::SelectAutoConnection => {
                 self.cfg.connection.auto_select = true;
                 self.cfg.connection.select_all = false;
@@ -478,6 +648,11 @@ impl AppController {
                     set.remove(item);
                 } else {
                     set.add(item);
+                    if let Some(req) = item.required_hardware() {
+                        let mut hw = self.cfg.hardware_items();
+                        hw.set_enabled(req, true);
+                        self.cfg.general.hardware_monitor_item = hw.0;
+                    }
                 }
                 self.cfg.set_display_item_set(&set);
                 self.apply_updated_config(self.cfg.clone());
@@ -500,7 +675,7 @@ impl AppController {
                 self.invoke_plugin_options(p_idx, owner_hwnd.0 as isize);
             }
             MenuAction::PluginInfo(p_idx) => {
-                open_plugin_details_dialog(&self.plugins, p_idx, &self.look);
+                open_plugin_details_dialog(&self.plugins, p_idx, &self.cfg, &self.look);
             }
             MenuAction::PluginCommand(p_idx, cmd_idx) => {
                 if let Some(p) = self.plugins.plugin(p_idx) {
@@ -513,33 +688,68 @@ impl AppController {
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::ToggleFloating => {
-                self.cfg.main_wnd.hide_main_window = !self.cfg.main_wnd.hide_main_window;
+                let next = !self.cfg.panel.enable_standalone;
+                self.cfg.panel.set_standalone_enabled(next);
+                self.cfg.main_wnd.hide_main_window = !next;
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::ToggleMoreInfo => {
-                self.cfg.main_wnd.show_more_info = !self.cfg.main_wnd.show_more_info;
+                let next = !self.cfg.panel.show_more_info;
+                self.cfg.panel.show_more_info = next;
+                self.cfg.main_wnd.show_more_info = next;
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::ToggleAlwaysOnTop => {
-                self.cfg.main_wnd.always_on_top = !self.cfg.main_wnd.always_on_top;
+                let next = self.cfg.panel.window_layer != tm_config::WindowLayer::AlwaysOnTop;
+                self.cfg.main_wnd.always_on_top = next;
+                let layer = if next {
+                    tm_config::WindowLayer::AlwaysOnTop
+                } else {
+                    tm_config::WindowLayer::Normal
+                };
+                self.cfg.panel.window_layer = layer;
+                self.cfg.main_wnd.window_layer = layer;
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::ToggleLockPos => {
-                self.cfg.main_wnd.lock_window_pos = !self.cfg.main_wnd.lock_window_pos;
+                let next = !self.cfg.panel.lock_position;
+                self.cfg.panel.lock_position = next;
+                self.cfg.main_wnd.lock_window_pos = next;
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::ToggleMousePenetrate => {
-                self.cfg.main_wnd.mouse_penetrate = !self.cfg.main_wnd.mouse_penetrate;
+                let next = !self.cfg.panel.mouse_penetrate;
+                self.cfg.panel.mouse_penetrate = next;
+                self.cfg.main_wnd.mouse_penetrate = next;
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::OpenConnectionDetails => {
-                open_or_focus_connection_details(&self.latest_metrics.connection_details, &self.look);
+                open_or_focus_connection_details(
+                    &self.latest_metrics.connection_details,
+                    &self.cfg,
+                    &self.look,
+                );
             }
             MenuAction::OpenHistory => {
-                open_or_focus_history(&self.history, &self.cfg, &self.look);
+                open_or_focus_history(&self.history.borrow(), &self.cfg, &self.look);
             }
             MenuAction::OpenSettings => {
-                open_or_focus_settings(&self.config_dir, &self.cfg, &self.look, &self.plugins);
+                open_or_focus_settings(
+                    &self.config_dir,
+                    &self.cfg,
+                    &self.look,
+                    &self.plugins,
+                    &self.latest_metrics.snapshot.adapters,
+                );
+                update_settings_sensor_metadata(
+                    &self.latest_metrics.cpu_sensor_names,
+                    &self.latest_metrics.disk_names,
+                    &self.latest_metrics.sensor_backend,
+                );
+                update_settings_provider_state(
+                    &self.providers.live_statuses(),
+                    &self.providers.cells(),
+                );
             }
             MenuAction::Exit => {
                 unsafe { PostQuitMessage(0) };
@@ -588,38 +798,58 @@ impl AppController {
                 if let Some(ref mut p) = self.panel {
                     p.set_dpi(dpi);
                 }
-                let f_dpi = self.floating.as_ref().map(|f| f.dpi()).unwrap_or(96);
-                self.plugins.update_dpi(f_dpi, dpi);
+                self.plugins.update_dpi(dpi, dpi);
                 self.render_panel();
+            }
+            UiEvent::PanelMoved {
+                x,
+                y,
+                monitor_id,
+                rel_x,
+                rel_y,
+                work_w,
+                work_h,
+                monitor_index,
+            } => {
+                self.cfg.panel.free_x = x;
+                self.cfg.panel.free_y = y;
+                self.cfg.panel.monitor_id = monitor_id;
+                self.cfg.panel.free_rel_x = rel_x;
+                self.cfg.panel.free_rel_y = rel_y;
+                self.cfg.panel.monitor_work_w = work_w;
+                self.cfg.panel.monitor_work_h = work_h;
+                self.cfg.panel.monitor = monitor_index;
+                self.persist_config();
             }
             UiEvent::PanelHover(_x, _y) => {
                 self.hover_on_panel = true;
+                let dcfg = self.display_cfg().into_owned();
                 if let Some(ref p) = self.panel {
                     p.notify_pointer_over();
-                    if self.cfg.taskbar.show_tool_tip
+                    if dcfg.taskbar.show_tool_tip
                         && let Some(ref mut tip) = self.tooltip
                     {
                         let mut cur = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut cur);
                         }
+                        let eff_look = dcfg.effective_look(&self.look);
                         tip.show_or_update(
                             p.window_rect(),
                             cur,
                             p.dpi(),
-                            &self.cfg,
-                            &self.look,
+                            &dcfg,
+                            &eff_look,
                             &self.latest_metrics.snapshot,
                             &self.plugins,
+                            &self.providers.cells(),
                         );
                     }
                 }
             }
             UiEvent::PanelLeave => {
                 self.hover_on_panel = false;
-                if !self.hover_on_floating
-                    && let Some(ref mut tip) = self.tooltip
-                {
+                if let Some(ref mut tip) = self.tooltip {
                     tip.hide();
                 }
             }
@@ -649,12 +879,15 @@ impl AppController {
                 };
 
                 let hit_plugin = self.panel.as_ref().and_then(|p| {
-                    p.plan().hit_test(cx, cy).and_then(|placed| {
-                        placed
-                            .item
-                            .plugin_indices
-                            .map(|(pi, ii)| (pi, ii, cx - placed.x, cy - placed.y))
-                    })
+                    p.plan()
+                        .hit_test(cx, cy)
+                        .and_then(|placed| {
+                            placed
+                                .item
+                                .plugin_indices
+                                .map(|(pi, ii)| (pi, ii, cx - placed.x, cy - placed.y))
+                        })
+                        .or_else(|| p.hit_test_plugin(cx, cy))
                 });
 
                 let mut handled_by_plugin = false;
@@ -715,129 +948,27 @@ impl AppController {
                             self.execute_menu_action(act, self.coord_hwnd);
                         }
                         MouseClickKind::Wheel(delta) => {
-                            let step: i32 = if delta > 0 { 16 } else { -16 };
-                            let next = ((self.cfg.panel.opacity as i32) + step).clamp(32, 240) as u8;
-                            if next != self.cfg.panel.opacity {
-                                self.cfg.panel.opacity = next;
+                            let step: i32 = if delta > 0 { 5 } else { -5 };
+                            let next = ((self.cfg.appearance.tint_opacity as i32) + step)
+                                .clamp(20, 95) as u8;
+                            if next != self.cfg.appearance.tint_opacity {
+                                self.cfg.appearance.tint_opacity = next;
+                                self.cfg.panel.opacity =
+                                    ((u16::from(next) * 255) / 100).clamp(32, 240) as u8;
+                                if let Some((ref mut app, _)) = self.appearance_preview {
+                                    app.tint_opacity = next;
+                                }
                                 self.config_dirty = true;
                                 self.persist_config();
+                                refresh_settings_from_config(&self.cfg, &self.plugins);
+                                refresh_secondary_appearance(&self.cfg, &self.look);
                                 self.render_panel();
                             }
                         }
                     }
                 }
             }
-            UiEvent::FloatingPaint => self.render_floating(),
-            UiEvent::FloatingDpiChanged(dpi) => {
-                if let Some(ref mut f) = self.floating {
-                    f.set_dpi(dpi);
-                }
-                let p_dpi = self.panel.as_ref().map(|p| p.dpi()).unwrap_or(96);
-                self.plugins.update_dpi(dpi, p_dpi);
-                self.render_floating();
-            }
-            UiEvent::FloatingMoved(x, y) => {
-                self.cfg.main_wnd.position_x = x;
-                self.cfg.main_wnd.position_y = y;
-                self.persist_config();
-            }
-            UiEvent::FloatingHover(_x, _y) => {
-                self.hover_on_floating = true;
-                if self.cfg.main_wnd.show_tool_tip
-                    && let Some(ref f) = self.floating
-                    && let Some(ref mut tip) = self.tooltip
-                {
-                    let mut cur = POINT::default();
-                    unsafe {
-                        let _ = GetCursorPos(&mut cur);
-                    }
-                    tip.show_or_update(
-                        f.window_rect(),
-                        cur,
-                        f.dpi(),
-                        &self.cfg,
-                        &self.look,
-                        &self.latest_metrics.snapshot,
-                        &self.plugins,
-                    );
-                }
-            }
-            UiEvent::FloatingLeave => {
-                self.hover_on_floating = false;
-                if !self.hover_on_panel
-                    && let Some(ref mut tip) = self.tooltip
-                {
-                    tip.hide();
-                }
-            }
-            UiEvent::FloatingMouse { kind, x, y } => {
-                let flt_hwnd = self
-                    .floating
-                    .as_ref()
-                    .map(|f| f.hwnd())
-                    .unwrap_or(self.coord_hwnd);
-                let hit = self
-                    .floating
-                    .as_ref()
-                    .and_then(|f| f.hit_test_plugin(x, y).cloned());
-                let mut handled = false;
-                if let Some(h) = hit
-                    && let Some(plugin) = self.plugins.plugin(h.p_idx)
-                    && let Some(p_item) = plugin.item(h.i_idx)
-                {
-                    let m_type = match kind {
-                        MouseClickKind::LeftUp => MouseEventType::LeftClick,
-                        MouseClickKind::DoubleClick => MouseEventType::DoubleClick,
-                        MouseClickKind::RightUp => MouseEventType::RightClick,
-                        MouseClickKind::Wheel(d) => {
-                            if d > 0 {
-                                MouseEventType::WheelUp
-                            } else {
-                                MouseEventType::WheelDown
-                            }
-                        }
-                    };
-                    if p_item.on_mouse_event(
-                        m_type,
-                        x - h.x,
-                        y - h.y,
-                        flt_hwnd.0 as isize,
-                        MouseEventFlag::None,
-                    ) != 0
-                    {
-                        handled = true;
-                        self.render_floating();
-                    }
-                }
-                if !handled {
-                    match kind {
-                        MouseClickKind::DoubleClick => {
-                            let act = self.cfg.main_wnd.double_click_action;
-                            let exe = self.cfg.main_wnd.double_click_exe.clone();
-                            self.run_double_click_action(act, &exe);
-                        }
-                        MouseClickKind::RightUp => {
-                            if let Some(ref mut tip) = self.tooltip {
-                                tip.hide();
-                            }
-                            let mut pt = POINT::default();
-                            unsafe {
-                                let _ = GetCursorPos(&mut pt);
-                            }
-                            let act = show_context_menu(
-                                self.coord_hwnd,
-                                pt.x,
-                                pt.y,
-                                &self.cfg,
-                                &self.latest_metrics.adapters,
-                                &self.plugins,
-                            );
-                            self.execute_menu_action(act, self.coord_hwnd);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            UiEvent::DisplayConfigChanged => self.render_panel(),
             UiEvent::TrayLeftClick | UiEvent::TrayDoubleClick => {
                 let act = self.cfg.main_wnd.double_click_action;
                 let exe = self.cfg.main_wnd.double_click_exe.clone();
@@ -859,16 +990,35 @@ impl AppController {
                 self.execute_menu_action(act, self.coord_hwnd);
             }
             UiEvent::OpenSettingsDialog => {
-                open_or_focus_settings(&self.config_dir, &self.cfg, &self.look, &self.plugins);
+                open_or_focus_settings(
+                    &self.config_dir,
+                    &self.cfg,
+                    &self.look,
+                    &self.plugins,
+                    &self.latest_metrics.snapshot.adapters,
+                );
+                update_settings_sensor_metadata(
+                    &self.latest_metrics.cpu_sensor_names,
+                    &self.latest_metrics.disk_names,
+                    &self.latest_metrics.sensor_backend,
+                );
+                update_settings_provider_state(
+                    &self.providers.live_statuses(),
+                    &self.providers.cells(),
+                );
             }
             UiEvent::OpenConnectionDialog => {
-                open_or_focus_connection_details(&self.latest_metrics.connection_details, &self.look);
+                open_or_focus_connection_details(
+                    &self.latest_metrics.connection_details,
+                    &self.cfg,
+                    &self.look,
+                );
             }
             UiEvent::OpenHistoryDialog => {
-                open_or_focus_history(&self.history, &self.cfg, &self.look);
+                open_or_focus_history(&self.history.borrow(), &self.cfg, &self.look);
             }
             UiEvent::OpenPluginDetailsDialog(idx) => {
-                open_plugin_details_dialog(&self.plugins, idx, &self.look);
+                open_plugin_details_dialog(&self.plugins, idx, &self.cfg, &self.look);
             }
             UiEvent::InvokePluginOptions(idx) => {
                 let parent = settings_hwnd_if_open();
@@ -877,10 +1027,52 @@ impl AppController {
             UiEvent::ConfigUpdatedFromUi => {
                 if let Some(draft) = take_settings_draft() {
                     self.apply_updated_config(draft);
+                    update_settings_provider_state(
+                        &self.providers.live_statuses(),
+                        &self.providers.cells(),
+                    );
                 }
             }
+            UiEvent::PreviewAppearance {
+                appearance,
+                corner_radius,
+            } => {
+                self.appearance_preview = Some((appearance, corner_radius));
+                let dcfg = self.display_cfg().into_owned();
+                refresh_secondary_appearance(&dcfg, &self.look);
+                self.render_panel();
+                if self.hover_on_panel
+                    && let Some(ref mut tip) = self.tooltip
+                {
+                    let eff_look = dcfg.effective_look(&self.look);
+                    tip.refresh_if_visible(
+                        &dcfg,
+                        &eff_look,
+                        &self.latest_metrics.snapshot,
+                        &self.plugins,
+                        &self.providers.cells(),
+                    );
+                }
+            }
+            UiEvent::ClearAppearancePreview => {
+                if self.appearance_preview.take().is_some() {
+                    refresh_secondary_appearance(&self.cfg, &self.look);
+                    self.render_panel();
+                }
+            }
+            UiEvent::RefreshProvidersNow => {
+                self.providers.refresh();
+                update_settings_provider_state(
+                    &self.providers.live_statuses(),
+                    &self.providers.cells(),
+                );
+            }
             UiEvent::ImportLegacyConfigRequested => {
-                let candidates = detect_legacy_ini_candidates();
+                let candidates = if std::env::args_os().any(|a| a == "--isolated") {
+                    Vec::new()
+                } else {
+                    detect_legacy_ini_candidates()
+                };
                 if let Some(ini_path) = candidates.first() {
                     match import_traffic_monitor_ini(ini_path) {
                         Ok(imported) => {
@@ -889,12 +1081,20 @@ impl AppController {
                                 if hist_path.exists()
                                     && let Ok(other_hist) = HistoryTrafficFile::load(&hist_path)
                                 {
-                                    self.history.merge(
-                                        &other_hist,
-                                        true,
-                                        Local::now().date_naive(),
-                                    );
-                                    let _ = self.history.save(&self.history_dat_path);
+                                    let (tu, td) = {
+                                        let mut hist = self.history.borrow_mut();
+                                        hist.merge(
+                                            &other_hist,
+                                            true,
+                                            Local::now().date_naive(),
+                                        );
+                                        let _ = hist.save(&self.history_dat_path);
+                                        (hist.today_up_bytes(), hist.today_down_bytes())
+                                    };
+                                    self.poller.set_today_bytes(tu, td);
+                                    self.latest_metrics.snapshot.today_up_bytes = tu;
+                                    self.latest_metrics.snapshot.today_down_bytes = td;
+                                    update_history_window(&self.history.borrow());
                                 }
                             }
                             self.apply_updated_config(imported);
@@ -935,8 +1135,42 @@ impl AppController {
 
     fn handle_ipc_command(&mut self, cmd: IpcCommand) {
         match cmd {
+            IpcCommand::Place(slot) => {
+                if slot <= 6 {
+                    choose_placement(&mut self.cfg, slot);
+                    self.persist_config();
+                    self.render_panel();
+                }
+            }
+            IpcCommand::Attach(path) => {
+                if path.is_absolute()
+                    && path.file_name().is_some_and(|p| p == "look.json")
+                    && self.look_path.as_ref() != Some(&path)
+                {
+                    self.dock_path = resolve_dock_state_path(Some(&path), None);
+                    self.look_path = Some(path);
+                    self.watcher = watch(self.look_path.clone(), self.dock_path.clone());
+                    self.reload_look();
+                    self.reload_dock();
+                }
+            }
             IpcCommand::OpenSettings => {
-                open_or_focus_settings(&self.config_dir, &self.cfg, &self.look, &self.plugins);
+                open_or_focus_settings(
+                    &self.config_dir,
+                    &self.cfg,
+                    &self.look,
+                    &self.plugins,
+                    &self.latest_metrics.snapshot.adapters,
+                );
+                update_settings_sensor_metadata(
+                    &self.latest_metrics.cpu_sensor_names,
+                    &self.latest_metrics.disk_names,
+                    &self.latest_metrics.sensor_backend,
+                );
+                update_settings_provider_state(
+                    &self.providers.live_statuses(),
+                    &self.providers.cells(),
+                );
             }
             IpcCommand::Quit => unsafe {
                 PostQuitMessage(0);
@@ -961,11 +1195,71 @@ impl AppController {
     }
 }
 
+fn watch(look_path: Option<PathBuf>, dock_path: Option<PathBuf>) -> Option<ConfigFileWatcher> {
+    let mut watch_paths = Vec::new();
+    if let Some(ref lp) = look_path {
+        watch_paths.push(lp.clone());
+    }
+    if let Some(ref dp) = dock_path {
+        watch_paths.push(dp.clone());
+    }
+    let look_watch_target = look_path.clone();
+    let dock_watch_target = dock_path.clone();
+    if !watch_paths.is_empty() {
+        ConfigFileWatcher::watch(watch_paths, move |ev| {
+            let tm_config::FileWatchEvent::Changed(p) = ev;
+            if look_watch_target.as_ref() == Some(&p) {
+                post_to_coord(WM_APP_LOOK_CHANGED);
+            } else if dock_watch_target.as_ref() == Some(&p) {
+                post_to_coord(WM_APP_DOCK_CHANGED);
+            }
+        })
+        .ok()
+    } else {
+        None
+    }
+}
+
+fn choose_placement(cfg: &mut AppConfig, slot: u8) {
+    cfg.panel.display_mode_v2 = true;
+    if slot == 0 {
+        cfg.panel.enable_dock = false;
+        cfg.panel.enable_standalone = true;
+        cfg.panel.slot = 0;
+        cfg.panel.placement_mode = tm_config::PanelPlacementMode::EdgeSnap;
+        cfg.panel.edge = "bottom".into();
+    } else {
+        cfg.panel.enable_dock = true;
+        cfg.panel.dock_slot = slot;
+        cfg.panel.slot = slot;
+        cfg.panel.placement_mode = tm_config::PanelPlacementMode::Dock;
+        cfg.panel.edge = "auto".into();
+    }
+    cfg.panel.monitor = 0;
+    cfg.panel.dock_anchor = tm_config::DockAnchor::Auto;
+    cfg.taskbar.show_taskbar_wnd = true;
+}
+
 pub fn run() -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--dll-helper")
+    {
+        let _gdiplus = GdiplusGuard::startup();
+        return if std::env::args_os()
+            .nth(2)
+            .and_then(|p| tm_plugin_host::manager::helper(Path::new(&p)))
+            .is_some()
+        {
+            0
+        } else {
+            1
+        };
+    }
     let cli = CliArgs::parse_env();
     let config_dir = resolve_config_dir(cli.config_dir.as_deref());
     let _ = std::fs::create_dir_all(&config_dir);
@@ -988,10 +1282,27 @@ pub fn run() -> i32 {
         Err(_) => return 1,
     };
 
+    let placement = std::env::args().find_map(|s| match s.as_str() {
+        "--after-start" | "--left-start" => Some(1),
+        "--left-end" => Some(4),
+        "--dock-center-left" | "--center-start" => Some(5),
+        "--dock-center" | "--center-end" => Some(2),
+        "--dock-right-left" | "--right-start" => Some(6),
+        "--dock-right" | "--right-end" => Some(3),
+        "--standalone" => Some(0),
+        _ => None,
+    });
     if guard.already_running {
-        if cli.settings {
-            let _ = send_ipc_command(&config_dir, &IpcCommand::OpenSettings);
-        } else if cli.theme.is_some() || cli.lang.is_some() {
+        if let Some(path) = std::env::var_os("RUSTYFILES_LOOK") {
+            let _ = send_ipc_command(&config_dir, &IpcCommand::Attach(path.into()));
+        }
+        if let Some(slot) = placement {
+            let _ = send_ipc_command(&config_dir, &IpcCommand::Place(slot));
+            if !cli.settings {
+                return 0;
+            }
+        }
+        if cli.theme.is_some() || cli.lang.is_some() {
             let _ = send_ipc_command(
                 &config_dir,
                 &IpcCommand::ApplyCli {
@@ -999,9 +1310,8 @@ pub fn run() -> i32 {
                     lang: cli.lang.clone(),
                 },
             );
-        } else {
-            let _ = send_ipc_command(&config_dir, &IpcCommand::OpenSettings);
         }
+        let _ = send_ipc_command(&config_dir, &IpcCommand::OpenSettings);
         return 0;
     }
 
@@ -1011,6 +1321,10 @@ pub fn run() -> i32 {
     let history_dat_path = config_dir.join("history_traffic.dat");
     let (mut cfg, config_existed) =
         load_or_import_initial_config(&config_dir, &config_toml_path, &history_dat_path);
+    if let Some(slot) = placement {
+        choose_placement(&mut cfg, slot);
+        let _ = cfg.save_atomic(&config_toml_path);
+    }
 
     if let Some(ref lang) = cli.lang {
         cfg.general.language = lang.clone();
@@ -1025,18 +1339,33 @@ pub fn run() -> i32 {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let look_path = resolve_look_path(exe_dir.as_deref());
+    let isolated = std::env::args_os().any(|a| a == "--isolated")
+        && std::env::var_os("RUSTYFILES_LOOK").is_none();
+    let look_path = if isolated {
+        Some(config_dir.join("look.json"))
+    } else {
+        resolve_look_path(exe_dir.as_deref())
+    };
     let dock_path = resolve_dock_state_path(look_path.as_deref(), exe_dir.as_deref());
 
-    let mut look = look_path
+    let look = look_path
         .as_deref()
         .and_then(|p| LookConfig::load(p).ok())
-        .unwrap_or_default();
-    apply_theme_override(&mut look, cli.theme.as_deref());
+        .unwrap_or_else(|| {
+            let mut l = LookConfig::default();
+            apply_theme_override(&mut l, Some(cli.theme.as_deref().unwrap_or("system")));
+            l
+        });
 
     let dock_state = dock_path.as_deref().and_then(|p| DockState::load(p).ok());
-    let history = HistoryTrafficFile::load(&history_dat_path)
+    let history_loaded = HistoryTrafficFile::load(&history_dat_path)
         .unwrap_or_else(|_| HistoryTrafficFile::new_now());
+    let init_today_up = history_loaded.today_up_bytes();
+    let init_today_down = history_loaded.today_down_bytes();
+    let history = Rc::new(RefCell::new(history_loaded));
+    ENDSESSION_HISTORY_FLUSH.with(|c| {
+        *c.borrow_mut() = Some((history_dat_path.clone(), Rc::clone(&history)));
+    });
 
     // Create hidden IPC / Coordinator HWND
     let coord_hwnd = match create_coordinator_window(&config_dir) {
@@ -1066,7 +1395,23 @@ pub fn run() -> i32 {
     });
 
     let mut plugins = PluginManager::from_app_config(&config_dir, &cfg, Some(notify_cb), None);
-    let _ = plugins.load_plugins(&cfg.plugins.disabled);
+    let mut disabled = cfg.plugins.disabled.clone();
+    // Avoid polling a quota twice when migrating from the matching Windows DLL.
+    for entry in std::fs::read_dir(plugins.plugins_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let file = entry.file_name().to_string_lossy().to_string();
+        let name = file.to_ascii_lowercase();
+        if tm_config::PLATFORMS.iter().enumerate().any(|(i, p)| {
+            cfg.providers.sources[i].enabled && name.contains(&p.to_ascii_lowercase())
+        }) {
+            disabled.push(file);
+        }
+    }
+    let _ = plugins.discover(&disabled, !cfg.plugins.in_process);
+    let auto_plugins = !config_existed && cfg.taskbar.plugin_display_items.is_empty();
 
     // On a fresh config without INI import, auto-enable discovered plugin items by default.
     if !config_existed && cfg.taskbar.plugin_display_items.is_empty() {
@@ -1083,31 +1428,36 @@ pub fn run() -> i32 {
     plugins.push_extended_info(build_extended_info(&cfg, &look));
 
     let panel = DetachedPanelWindow::create();
-    let floating = FloatingWindow::create();
     let tooltip = TooltipWindow::create();
     let tray = TrayIcon::new(coord_hwnd);
 
-    plugins.update_hwnds(
-        floating.as_ref().map(|f| f.hwnd().0 as isize).unwrap_or(0),
-        panel.as_ref().map(|p| p.hwnd().0 as isize).unwrap_or(0),
-    );
-    plugins.update_dpi(
-        floating.as_ref().map(|f| f.dpi()).unwrap_or(96),
-        panel.as_ref().map(|p| p.dpi()).unwrap_or(96),
-    );
+    let panel_hwnd = panel.as_ref().map(|p| p.hwnd().0 as isize).unwrap_or(0);
+    let panel_dpi = panel.as_ref().map(|p| p.dpi()).unwrap_or(96);
+    plugins.update_hwnds(panel_hwnd, panel_hwnd);
+    plugins.update_dpi(panel_dpi, panel_dpi);
 
     let metrics_queues = Arc::clone(&queues);
     let metrics_cfg = MetricsConfig::from_app_config(&cfg);
     let poller = MetricsPoller::start_with_initial_today::<fn(&MetricsUpdate)>(
         metrics_cfg,
-        history.today_up_bytes(),
-        history.today_down_bytes(),
+        init_today_up,
+        init_today_down,
         Some(Box::new(move |upd: &MetricsUpdate| {
             if let Ok(mut g) = metrics_queues.metrics.lock() {
-                if g.len() >= 4 {
-                    g.pop_front();
+                let mut next = upd.clone();
+                if g.len() >= 4
+                    && let Some(old) = g.pop_back()
+                {
+                    next.delta_up_bytes = next.delta_up_bytes.saturating_add(old.delta_up_bytes);
+                    next.delta_down_bytes =
+                        next.delta_down_bytes.saturating_add(old.delta_down_bytes);
+                    for alert in old.alerts {
+                        if next.alerts.len() < 32 {
+                            next.alerts.push(alert);
+                        }
+                    }
                 }
-                g.push_back(upd.clone());
+                g.push_back(next);
             }
             post_to_coord(WM_APP_METRICS_UPDATE);
         })),
@@ -1117,28 +1467,7 @@ pub fn run() -> i32 {
     plugins.poll_all(&initial_metrics.snapshot);
 
     // Watch look.json & dock-state.json
-    let mut watch_paths = Vec::new();
-    if let Some(ref lp) = look_path {
-        watch_paths.push(lp.clone());
-    }
-    if let Some(ref dp) = dock_path {
-        watch_paths.push(dp.clone());
-    }
-    let look_watch_target = look_path.clone();
-    let dock_watch_target = dock_path.clone();
-    let mut _watcher = if !watch_paths.is_empty() {
-        ConfigFileWatcher::watch(watch_paths, move |ev| {
-            let tm_config::FileWatchEvent::Changed(p) = ev;
-            if look_watch_target.as_ref() == Some(&p) {
-                post_to_coord(WM_APP_LOOK_CHANGED);
-            } else if dock_watch_target.as_ref() == Some(&p) {
-                post_to_coord(WM_APP_DOCK_CHANGED);
-            }
-        })
-        .ok()
-    } else {
-        None
-    };
+    let watcher = watch(look_path.clone(), dock_path.clone());
 
     let write_status_file = cli.headless_smoke_ms.is_some()
         || std::env::var_os("TRAFFICMONITOR_WRITE_STATUS").is_some();
@@ -1150,6 +1479,10 @@ pub fn run() -> i32 {
         look_path,
         dock_path,
         cli_theme: cli.theme.clone(),
+        watcher,
+        bridge: crate::bridge::Bridge::new(),
+        last_attachment: None,
+        providers: tm_engine::Worker::new(&cfg.providers),
         cfg,
         look,
         dock_state,
@@ -1158,7 +1491,6 @@ pub fn run() -> i32 {
         latest_metrics: initial_metrics,
         poller,
         panel,
-        floating,
         tooltip,
         tray,
         coord_hwnd,
@@ -1166,7 +1498,7 @@ pub fn run() -> i32 {
         write_status_file,
         config_dirty: false,
         hover_on_panel: false,
-        hover_on_floating: false,
+        appearance_preview: None,
     };
 
     controller.render_all();
@@ -1179,11 +1511,17 @@ pub fn run() -> i32 {
             &controller.cfg,
             &controller.look,
             &controller.plugins,
+            &controller.latest_metrics.snapshot.adapters,
+        );
+        update_settings_sensor_metadata(
+            &controller.latest_metrics.cpu_sensor_names,
+            &controller.latest_metrics.disk_names,
+            &controller.latest_metrics.sensor_backend,
         );
     }
 
     unsafe {
-        let _ = SetTimer(Some(coord_hwnd), TIMER_PLACEMENT_ID, 250, None);
+        let _ = SetTimer(Some(coord_hwnd), TIMER_PLACEMENT_ID, 750, None);
         let _ = SetTimer(Some(coord_hwnd), TIMER_HISTORY_SAVE_ID, 30_000, None);
         if let Some(ms) = cli.headless_smoke_ms {
             let _ = SetTimer(
@@ -1196,6 +1534,14 @@ pub fn run() -> i32 {
     }
 
     // Standard Win32 message loop
+    let mut discovered_ids: std::collections::HashSet<_> = controller
+        .cfg
+        .taskbar
+        .plugin_display_items
+        .iter()
+        .cloned()
+        .collect();
+    let mut history_save_ticks = 0u32;
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1223,12 +1569,36 @@ pub fn run() -> i32 {
                 controller.reload_dock();
             }
             if unsafe_take_placement_tick() {
+                if controller.plugins.refresh_helpers() && auto_plugins {
+                    let mut changed = false;
+                    for id in controller.plugins.item_ids() {
+                        if discovered_ids.insert(id.clone())
+                            && !controller.cfg.taskbar.plugin_display_items.contains(&id)
+                        {
+                            controller.cfg.taskbar.plugin_display_items.push(id);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        controller.persist_config();
+                    }
+                }
+                match controller.bridge.action() {
+                    1 => controller.handle_ipc_command(IpcCommand::OpenSettings),
+                    2 => controller.handle_ui_event(UiEvent::TrayRightClick),
+                    _ => {}
+                }
                 controller.render_panel();
             }
-            if unsafe_take_history_save_tick()
-                && controller.history.should_autosave(TEN_MIB)
-            {
-                let _ = controller.history.save(&controller.history_dat_path);
+            if unsafe_take_history_save_tick() {
+                history_save_ticks = history_save_ticks.saturating_add(1);
+                let mut hist = controller.history.borrow_mut();
+                if hist.should_autosave(AUTOSAVE_THRESHOLD_BYTES)
+                    || (history_save_ticks >= 10 && hist.has_unsaved_traffic())
+                {
+                    let _ = hist.save(&controller.history_dat_path);
+                    history_save_ticks = 0;
+                }
             }
         }
     }
@@ -1242,22 +1612,28 @@ pub fn run() -> i32 {
         }
     }
 
-    if let Some(mut w) = _watcher.take() {
+    if let Some(mut w) = controller.watcher.take() {
         w.stop();
     }
     controller.poller.stop();
-    let _ = controller.history.save(&controller.history_dat_path);
+    let _ = std::fs::remove_file(controller.config_dir.join("dock-status.json"));
+    let _ = controller.history.borrow_mut().save(&controller.history_dat_path);
+    ENDSESSION_HISTORY_FLUSH.with(|c| {
+        *c.borrow_mut() = None;
+    });
     if controller.config_dirty {
         controller.persist_config();
     }
     if controller.write_status_file {
         controller.write_runtime_status();
     }
+    close_all_dialogs();
     controller.tray.remove();
     controller.panel.take();
-    controller.floating.take();
     controller.tooltip.take();
     controller.plugins.unload_all();
+    crate::fluent_ui::shutdown_d2d();
+    crate::dcomp::shutdown_dcomp();
 
     unsafe {
         let _ = DestroyWindow(coord_hwnd);
@@ -1375,6 +1751,23 @@ unsafe extern "system" fn coord_wnd_proc(
             LRESULT(0)
         }
         WM_APP_UI_EVENT | WM_APP_METRICS_UPDATE | WM_APP_PLUGIN_NOTIFY | WM_APP_IPC_COMMAND => {
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                ENDSESSION_HISTORY_FLUSH.with(|c| {
+                    if let Ok(guard) = c.try_borrow()
+                        && let Some((ref path, ref hist_rc)) = *guard
+                        && let Ok(mut hist) = hist_rc.try_borrow_mut()
+                    {
+                        let _ = hist.save(path);
+                    }
+                });
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),

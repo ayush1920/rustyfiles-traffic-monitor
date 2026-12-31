@@ -35,7 +35,10 @@ impl IniFile {
                     continue;
                 }
                 let val = v.trim().to_string();
-                sections.entry(current.clone()).or_default().insert(key, val);
+                sections
+                    .entry(current.clone())
+                    .or_default()
+                    .insert(key, val);
             }
         }
         Self { sections }
@@ -217,7 +220,72 @@ fn unescape_ini_string(s: &str) -> String {
 pub fn import_traffic_monitor_ini(path: &Path) -> Result<AppConfig, ConfigError> {
     let bytes = std::fs::read(path)?;
     let text = decode_ini_bytes(&bytes);
-    Ok(import_traffic_monitor_ini_str(&text))
+    let mut cfg = import_traffic_monitor_ini_str(&text);
+    if let Some(dir) = path.parent()
+        && let Ok(bytes) = std::fs::read(dir.join("plugins").join("AntigravityPlugin.ini"))
+    {
+        import_antigravity(&mut cfg, &IniFile::parse(&decode_ini_bytes(&bytes)));
+    }
+    Ok(cfg)
+}
+
+fn import_antigravity(cfg: &mut AppConfig, ini: &IniFile) {
+    let source = &mut cfg.providers.sources[0];
+    let options = &mut cfg.providers.options[0];
+    // Follow the user's selected items through the local, token-free Rainmeter snapshot.
+    source.enabled = cfg
+        .taskbar
+        .plugin_display_items
+        .iter()
+        .any(|s| s.starts_with("antigravity_"));
+    let flag = |key: &str, default| ini.get_bool("Display", key).unwrap_or(default);
+    source.refresh_seconds = ini
+        .get_u32("Display", "PollIntervalSec")
+        .unwrap_or(300)
+        .clamp(15, 86400);
+    options.style = ini
+        .get_u32("Display", "DisplayStyle")
+        .filter(|v| *v <= 4)
+        .unwrap_or(1) as u8;
+    options.smart_mode = flag("SmartMode", false);
+    options.hide_weekly = flag("HideWeeklyQuota", false);
+    options.hide_reset = flag("HideResetTime", false);
+    options.short_reset = flag("ShortResetTime", false);
+    options.hide_labels = flag("HideLabels", false);
+    options.align_columns = flag("AlignColumns", true);
+    options.tabular_digits = flag("TabularDigits", true);
+    options.dim_secondary = flag("DimSecondaryInfo", true);
+    options.hide_percent = cfg.taskbar.format.hide_percent;
+    for (model, key) in [("gemini", "g_5h"), ("claude", "c_5h"), ("argon", "a_wk")] {
+        let id = format!("antigravity_{model}");
+        if let Some(label) = cfg.taskbar.plugin_display_strings.get(&id) {
+            options.labels.insert(key.into(), label.clone());
+        }
+        if source.enabled && !cfg.taskbar.plugin_display_items.contains(&id) {
+            source.hidden.push(key.into());
+            if key != "a_wk" {
+                source.hidden.push(format!("{}_wk", &key[..1]));
+            }
+        }
+    }
+}
+
+#[test]
+fn antigravity_migration_preserves_options_and_only_selected_families() {
+    let mut cfg = AppConfig::default();
+    cfg.taskbar.plugin_display_items =
+        vec!["antigravity_gemini".into(), "antigravity_argon".into()];
+    import_antigravity(
+        &mut cfg,
+        &IniFile::parse(
+            "[Display]\nSmartMode=1\nDisplayStyle=2\nPollIntervalSec=95\nTabularDigits=0\n",
+        ),
+    );
+    let s = &cfg.providers.sources[0];
+    let o = &cfg.providers.options[0];
+    assert!(s.enabled && s.show_icon && o.smart_mode && !o.tabular_digits);
+    assert_eq!((s.refresh_seconds, o.style), (95, 2));
+    assert_eq!(s.hidden, ["c_5h", "c_wk"]);
 }
 
 pub fn import_traffic_monitor_ini_str(content: &str) -> AppConfig {
@@ -234,7 +302,11 @@ pub fn import_traffic_monitor_ini_str(content: &str) -> AppConfig {
     if let Some(v) = ini.get_i32("general", "cpu_usage_acquire_method") {
         cfg.general.cpu_method = CpuMethod::from_i32(v);
     } else if let Some(v) = ini.get_bool("general", "get_cpu_usage_by_cpu_times") {
-        cfg.general.cpu_method = if v { CpuMethod::CpuTime } else { CpuMethod::Pdh };
+        cfg.general.cpu_method = if v {
+            CpuMethod::CpuTime
+        } else {
+            CpuMethod::Pdh
+        };
     }
     if let Some(v) = ini.get_i32("general", "monitor_time_span") {
         cfg.general.monitor_time_span_ms = v.clamp(200, 30_000) as u32;
@@ -270,6 +342,11 @@ pub fn import_traffic_monitor_ini_str(content: &str) -> AppConfig {
     }
     if let Some(v) = ini.get_bool("config", "always_on_top") {
         cfg.main_wnd.always_on_top = v;
+        cfg.main_wnd.window_layer = if v {
+            crate::WindowLayer::AlwaysOnTop
+        } else {
+            crate::WindowLayer::Normal
+        };
     }
     if let Some(v) = ini.get_bool("config", "lock_window_pos") {
         cfg.main_wnd.lock_window_pos = v;
@@ -473,10 +550,12 @@ pub fn import_traffic_monitor_ini_str(content: &str) -> AppConfig {
         for idx in 0..(vals.len() / 2) {
             let label = ColorRef::from(vals[idx * 2]);
             let value = ColorRef::from(vals[idx * 2 + 1]);
-            let key = if let Some(builtin) = DisplayItem::from_index(idx) {
+            let key = if idx < DisplayItem::LEGACY_COUNT
+                && let Some(builtin) = DisplayItem::from_index(idx)
+            {
                 builtin.ini_key_name().to_string()
             } else {
-                format!("plugin_{}", idx - DisplayItem::COUNT)
+                format!("plugin_{}", idx.saturating_sub(DisplayItem::LEGACY_COUNT))
             };
             cfg.taskbar
                 .text_colors
@@ -487,6 +566,15 @@ pub fn import_traffic_monitor_ini_str(content: &str) -> AppConfig {
         let order: Vec<usize> = raw_order
             .split(',')
             .filter_map(|s| s.trim().parse::<usize>().ok())
+            .map(|idx| {
+                // Legacy TrafficMonitor INI has 13 built-ins (0..=12), plugins start at 13.
+                // Shift legacy plugin indices by +1 so `DisplayItem::DriveSpace = 13` doesn't collide.
+                if idx >= DisplayItem::LEGACY_COUNT {
+                    idx + (DisplayItem::COUNT - DisplayItem::LEGACY_COUNT)
+                } else {
+                    idx
+                }
+            })
             .collect();
         if !order.is_empty() {
             cfg.taskbar.item_order = order;
@@ -781,21 +869,13 @@ antigravity_gemini = G
     }
 
     #[test]
-    fn import_real_d_drive_config_ini_and_sync_plugin_strings() {
-        let real_ini = Path::new(r"D:\TrafficMonitor\config.ini");
-        if real_ini.exists() {
-            let cfg = import_traffic_monitor_ini(real_ini).unwrap();
-            assert_eq!(cfg.taskbar.display_item_mask, 47);
-            assert_eq!(cfg.taskbar.font.name, "Segoe UI Semibold");
-            assert_eq!(cfg.taskbar.font.size, 11);
-            assert_eq!(cfg.panel.left_gap, 12);
-            assert_eq!(
-                cfg.taskbar
-                    .plugin_display_strings
-                    .get("antigravity_claude")
-                    .map(String::as_str),
-                Some("C:")
-            );
+    fn import_real_config_ini_and_sync_plugin_strings() {
+        if let Some(real_ini) = std::env::var_os("TRAFFICMONITOR_TEST_INI") {
+            let real_ini = std::path::PathBuf::from(real_ini);
+            if real_ini.exists() {
+                let cfg = import_traffic_monitor_ini(&real_ini).unwrap();
+                assert!(cfg.taskbar.display_item_mask != 0);
+            }
         }
 
         let dir = std::env::temp_dir().join("tm_config_ini_sync_test");

@@ -2,14 +2,16 @@
 resolver = "3"
 members = [
     "crates/tm-core",
+    "crates/tm-engine",
     "crates/tm-config",
     "crates/tm-metrics",
     "crates/tm-plugin-host",
     "crates/tm-app",
+    "crates/tm-xfce",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -19,8 +21,6 @@ tm-core = { path = "crates/tm-core" }
 tm-config = { path = "crates/tm-config" }
 tm-metrics = { path = "crates/tm-metrics" }
 tm-plugin-host = { path = "crates/tm-plugin-host" }
-
-rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "11c2033d1ac856f548b64429a601d7ed9e0a987b" }
 
 chrono = "0.4"
 quick-xml = "0.37"

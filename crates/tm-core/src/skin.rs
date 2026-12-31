@@ -661,11 +661,12 @@ mod tests {
 
     #[test]
     fn parse_real_xml_test_skin() {
-        let path = Path::new(
-            r"c:\Users\Ayush\Desktop\Projects\windows_personalization\TrafficMonitor\TrafficMonitor\skins\xml_test",
-        );
+        let Some(skins_dir) = std::env::var_os("TRAFFICMONITOR_SKINS_DIR") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(skins_dir).join("xml_test");
         if path.exists() {
-            let skin = SkinFile::load_from_dir(path).unwrap();
+            let skin = SkinFile::load_from_dir(&path).unwrap();
             assert_eq!(skin.skin_info.skin_author, "zy");
             assert!(skin.skin_info.specify_each_item_color);
             assert_eq!(skin.skin_info.font.name, "Microsoft YaHei");
@@ -697,11 +698,12 @@ mod tests {
 
     #[test]
     fn parse_real_default_ini_skin() {
-        let path = Path::new(
-            r"c:\Users\Ayush\Desktop\Projects\windows_personalization\TrafficMonitor\TrafficMonitor\skins\0默认皮肤",
-        );
+        let Some(skins_dir) = std::env::var_os("TRAFFICMONITOR_SKINS_DIR") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(skins_dir).join("0默认皮肤");
         if path.exists() {
-            let skin = SkinFile::load_from_dir(path).unwrap();
+            let skin = SkinFile::load_from_dir(&path).unwrap();
             assert_eq!(skin.skin_info.skin_author, "zy");
             assert_eq!(skin.skin_info.text_colors[0], ColorRef(16384));
             assert_eq!(skin.layout_info.layout_l.width, 232);

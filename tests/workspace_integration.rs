@@ -1,5 +1,6 @@
+#![cfg(windows)]
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tm_app::cli::CliArgs;
@@ -51,11 +52,13 @@ fn live_binary_startup_metrics_plugin_and_quit_ipc() {
     cfg.taskbar.show_taskbar_wnd = false;
     cfg.save_atomic(&cfg_dir.join("config.toml")).unwrap();
 
-    let antigravity_src = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.dll");
-    let has_antigravity = antigravity_src.exists();
-    if has_antigravity {
-        std::fs::copy(antigravity_src, plugins_dir.join("AntigravityPlugin.dll")).unwrap();
-        let ini_src = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.ini");
+    let antigravity_src = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL").map(PathBuf::from);
+    let has_antigravity = antigravity_src.as_ref().is_some_and(|p| p.exists());
+    if let Some(ref src) = antigravity_src
+        && src.exists()
+    {
+        std::fs::copy(src, plugins_dir.join("AntigravityPlugin.dll")).unwrap();
+        let ini_src = src.with_extension("ini");
         if ini_src.exists() {
             let _ = std::fs::copy(ini_src, plugins_dir.join("AntigravityPlugin.ini"));
         }
@@ -86,7 +89,8 @@ fn live_binary_startup_metrics_plugin_and_quit_ipc() {
         if let Ok(text) = std::fs::read_to_string(&status_path)
             && let Ok(parsed) = serde_json::from_str::<RuntimeStatus>(&text)
         {
-            let enough_ticks = parsed.metrics_ticks >= 2;
+            let enough_ticks =
+                parsed.metrics_ticks >= 2 && (!has_antigravity || !parsed.plugins_loaded.is_empty());
             last_status = Some(parsed);
             if enough_ticks {
                 break;
@@ -313,7 +317,10 @@ fn regression_antigravity_rapid_poll_render_extended_info_and_edge_sizes() {
     use tm_core::ColorRef;
     use tm_plugin_host::PluginState;
 
-    let dll_path = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.dll");
+    let Some(dll_env) = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL") else {
+        return;
+    };
+    let dll_path = PathBuf::from(dll_env);
     if !dll_path.exists() {
         return;
     }
@@ -331,7 +338,7 @@ fn regression_antigravity_rapid_poll_render_extended_info_and_edge_sizes() {
         },
         ext,
     );
-    let idx = mgr.load_plugin_file(dll_path).expect("load AntigravityPlugin.dll");
+    let idx = mgr.load_plugin_file(&dll_path).expect("load AntigravityPlugin.dll");
     assert_eq!(mgr.plugin(idx).unwrap().state, PluginState::Loaded);
 
     for cycle in 0..120u64 {

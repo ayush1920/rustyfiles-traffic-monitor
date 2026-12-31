@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// All 13 built-in display items matching `TrafficMonitor/DisplayItem.h` enum order (`TDI_UP`..`TDI_TODAY_TRAFFIC`).
+/// All 14 built-in display items (`0..=12` match `TrafficMonitor/DisplayItem.h` `TDI_UP`..`TDI_TODAY_TRAFFIC`;
+/// `13` extends with logical drive storage capacity monitoring).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DisplayItem {
@@ -18,12 +19,14 @@ pub enum DisplayItem {
     TotalSpeed = 10,
     CpuFreq = 11,
     TodayTraffic = 12,
+    DriveSpace = 13,
 }
 
 impl DisplayItem {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
+    pub const LEGACY_COUNT: usize = 13;
 
-    pub const ALL: [DisplayItem; 13] = [
+    pub const ALL: [DisplayItem; 14] = [
         DisplayItem::Up,
         DisplayItem::Down,
         DisplayItem::Cpu,
@@ -37,6 +40,7 @@ impl DisplayItem {
         DisplayItem::TotalSpeed,
         DisplayItem::CpuFreq,
         DisplayItem::TodayTraffic,
+        DisplayItem::DriveSpace,
     ];
 
     pub const fn from_index(index: usize) -> Option<Self> {
@@ -54,6 +58,7 @@ impl DisplayItem {
             10 => Some(Self::TotalSpeed),
             11 => Some(Self::CpuFreq),
             12 => Some(Self::TodayTraffic),
+            13 => Some(Self::DriveSpace),
             _ => None,
         }
     }
@@ -83,6 +88,7 @@ impl DisplayItem {
             Self::TotalSpeed => "total_speed_string",
             Self::CpuFreq => "cpu_freq_string",
             Self::TodayTraffic => "today_traffic_string",
+            Self::DriveSpace => "drive_space_string",
         }
     }
 
@@ -102,6 +108,7 @@ impl DisplayItem {
             Self::TotalSpeed => "total_speed",
             Self::CpuFreq => "cpu_freq",
             Self::TodayTraffic => "today_traffic",
+            Self::DriveSpace => "drive_space",
         }
     }
 
@@ -134,6 +141,13 @@ impl DisplayItem {
             Self::GpuUsage | Self::GpuTemp => "GPU: ",
             Self::HddTemp | Self::HddUsage => "HDD: ",
             Self::MainBoardTemp => "MBD: ",
+            Self::DriveSpace => {
+                if is_main_window {
+                    "Drive: "
+                } else {
+                    ""
+                }
+            }
         }
     }
 
@@ -148,10 +162,11 @@ impl DisplayItem {
             Self::GpuTemp => "GPU Temperature",
             Self::HddTemp => "HDD Temperature",
             Self::MainBoardTemp => "Mainboard Temperature",
-            Self::HddUsage => "HDD Usage",
+            Self::HddUsage => "HDD I/O Usage",
             Self::TotalSpeed => "Total Net Speed",
             Self::CpuFreq => "CPU Frequency",
             Self::TodayTraffic => "Today's Traffic",
+            Self::DriveSpace => "Drive Space",
         }
     }
 
@@ -620,6 +635,47 @@ impl Default for PublicFormatSettings {
     }
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveSpaceDisplay {
+    /// Percentage used (e.g. `72%`).
+    #[default]
+    Percentage = 0,
+    /// Used / Total capacity (e.g. `340/476 GB`).
+    UsedTotal = 1,
+    /// Free space remaining (e.g. `136 GB free`).
+    FreeSpace = 2,
+}
+
+impl DriveSpaceDisplay {
+    pub const fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::UsedTotal,
+            2 => Self::FreeSpace,
+            _ => Self::Percentage,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Logical volume / mount storage capacity telemetry (`C:`, `D:`, `/`, `/home`, etc.).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveSpaceInfo {
+    /// Drive letter on Windows (`"C:"`, `"D:"`) or mount point on Linux (`"/"`, `"/home"`).
+    pub mount: String,
+    /// Optional volume label (e.g. `"Windows"`, `"Data"`).
+    pub label: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    /// Storage fill percentage (`0..=100`).
+    pub used_percent: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AdapterInfo {
     pub name: String,
@@ -666,6 +722,8 @@ pub struct MonitorSnapshot {
     pub cpu_freq_ghz: f32,
     pub active_adapter_name: Option<String>,
     pub adapters: Vec<AdapterInfo>,
+    #[serde(default)]
+    pub drives: Vec<DriveSpaceInfo>,
     pub sample_interval_ms: u32,
 }
 
@@ -690,6 +748,7 @@ impl Default for MonitorSnapshot {
             cpu_freq_ghz: -1.0,
             active_adapter_name: None,
             adapters: Vec::new(),
+            drives: Vec::new(),
             sample_interval_ms: 1000,
         }
     }
@@ -740,7 +799,7 @@ mod tests {
 
     #[test]
     fn display_item_bitmask_matches_config_ini() {
-        // D:\TrafficMonitor\config.ini has tbar_display_item = 47 (0b101111 = Up, Down, Cpu, Memory, CpuTemp)
+        // Legacy TrafficMonitor config.ini sample: tbar_display_item = 47 (0b101111 = Up, Down, Cpu, Memory, CpuTemp)
         let set = DisplayItemSet::from_bitmask(47);
         assert!(set.contains(DisplayItem::Up));
         assert!(set.contains(DisplayItem::Down));
@@ -759,10 +818,10 @@ mod tests {
             "antigravity_gemini".to_string(),
         ];
         let total = DisplayItem::COUNT + plugins.len();
-        let helper = ItemOrderHelper::from_string("0,1,13,999,1,14", total);
+        let helper = ItemOrderHelper::from_string("0,1,14,999,1,15", total);
         assert_eq!(
             helper.order,
-            vec![0, 1, 13, 14, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15]
+            vec![0, 1, 14, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16]
         );
         let resolved = helper.resolve(&plugins, Some(HardwareItems(HardwareItems::CPU)));
         assert_eq!(resolved[0], CommonDisplayItem::BuiltIn(DisplayItem::Up));

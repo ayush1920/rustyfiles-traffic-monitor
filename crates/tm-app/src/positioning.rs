@@ -1,13 +1,27 @@
-use tm_config::{DockAnchor, DockMonitorState, DockRect, DockState, PanelConfig, TaskbarConfig};
+use tm_config::{
+    DockAnchor, DockMonitorState, DockRect, DockState, PanelConfig, PanelPlacementMode,
+    TaskbarConfig,
+};
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
 };
 use windows::core::PCWSTR;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorSnapshotInfo {
+    /// Persistent Windows display device name (e.g. `\\.\DISPLAY1`).
+    pub id: String,
+    /// Zero-based index (primary monitor is always index `0`).
+    pub index: u32,
+    pub is_primary: bool,
+    /// Monitor work area excluding taskbar (`rcWork`).
+    pub work_area: DockRect,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PlacementReason {
@@ -20,6 +34,8 @@ pub enum PlacementReason {
     TaskbarRight,
     HiddenFullscreen,
     NoHostFound,
+    Screen,
+    FreeFlow,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -409,13 +425,495 @@ pub fn resolve_panel_placement<F: Fn(u32) -> bool>(
     panel_w: i32,
     panel_h: i32,
 ) -> PanelPlacement {
-    if let Some(ds) = dock
-        && is_dock_state_active(ds, pid_checker)
-    {
-        return compute_dock_panel_rect(ds, panel_cfg, panel_w, panel_h);
+    let hide_fs = panel_cfg.hide_when_fullscreen && sys_taskbar.fullscreen_active;
+    if panel_cfg.enable_standalone {
+        let monitors = enumerate_monitors();
+        return resolve_standalone_hud_placement(
+            &monitors,
+            panel_cfg,
+            panel_w,
+            panel_h,
+            hide_fs,
+        );
     }
-    compute_taskbar_panel_rect(sys_taskbar, panel_cfg, taskbar_cfg, panel_w, panel_h)
+    if panel_cfg.effective_placement_mode() == PanelPlacementMode::Dock && panel_cfg.edge == "auto" {
+        if let Some(ds) = dock
+            && is_dock_state_active(ds, pid_checker)
+        {
+            let mut panel = panel_cfg.clone();
+            if panel.dock_anchor == DockAnchor::Auto {
+                if panel.slot == 1 {
+                    panel.dock_anchor = DockAnchor::RightOfLeftIsland;
+                }
+                if panel.slot == 3 {
+                    panel.dock_anchor = DockAnchor::LeftOfRightIsland;
+                }
+            }
+            let mut selected = ds.clone();
+            if let Some(mon) = ds.monitors.get(panel.monitor as usize) {
+                selected.away = mon.away;
+                selected.monitors = vec![mon.clone()];
+            }
+            return compute_dock_panel_rect(&selected, &panel, panel_w, panel_h);
+        }
+        let p = compute_taskbar_panel_rect(sys_taskbar, panel_cfg, taskbar_cfg, panel_w, panel_h);
+        if p.reason != PlacementReason::NoHostFound {
+            return p;
+        }
+    }
+    let monitors = enumerate_monitors();
+    resolve_standalone_hud_placement(&monitors, panel_cfg, panel_w, panel_h, hide_fs)
 }
+
+/// Resolves Standalone HUD placement across live monitors (`FreeFlow` or `EdgeSnap`),
+/// remembering monitor identity (`monitor_id`) and safely recovering onto an available
+/// monitor whenever a previously used display is disconnected or coordinates are stale.
+/// Guarantees the entire HUD rect stays strictly inside an active monitor's work area.
+pub fn resolve_standalone_hud_placement(
+    monitors: &[MonitorSnapshotInfo],
+    panel_cfg: &PanelConfig,
+    panel_w: i32,
+    panel_h: i32,
+    fullscreen: bool,
+) -> PanelPlacement {
+    let fallback_area = monitors
+        .first()
+        .map(|m| m.work_area)
+        .unwrap_or(DockRect {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        });
+
+    if panel_cfg.effective_standalone_mode() == PanelPlacementMode::EdgeSnap {
+        let area = monitors
+            .get(panel_cfg.monitor as usize)
+            .map(|m| m.work_area)
+            .unwrap_or(fallback_area);
+        return screen(area, panel_cfg, panel_w, panel_h, fullscreen);
+    }
+
+    resolve_free_flow_across_monitors(monitors, panel_cfg, panel_w, panel_h, fullscreen)
+}
+
+/// Pure multi-monitor Free-Flow placement & disconnect recovery resolver:
+/// 1. Unset (`free_x == -1 && free_y == -1 && monitor_id.is_empty()`): default visible spot on primary.
+/// 2. Saved `monitor_id` is still connected: restores onto that exact monitor (with DPI/resolution
+///    proportional adjustment if work area resized), strictly clamped inside its `work_area`.
+/// 3. Saved `monitor_id` is no longer available (unplugged/restarted): recovers cleanly onto the
+///    primary available monitor, strictly clamped inside its `work_area`.
+/// 4. Legacy `(free_x, free_y)` without `monitor_id`: uses the active monitor containing the point;
+///    if the point lies outside ALL connected monitors (obscure/stale coordinates), resets cleanly
+///    onto the primary monitor's `work_area`.
+pub fn resolve_free_flow_across_monitors(
+    monitors: &[MonitorSnapshotInfo],
+    panel_cfg: &PanelConfig,
+    panel_w: i32,
+    panel_h: i32,
+    fullscreen: bool,
+) -> PanelPlacement {
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first());
+    let fallback_work = primary.map(|m| m.work_area).unwrap_or(DockRect {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    });
+
+    let is_unset =
+        panel_cfg.free_x == -1 && panel_cfg.free_y == -1 && panel_cfg.monitor_id.is_empty();
+    if is_unset {
+        return compute_free_flow_rect(fallback_work, -1, -1, panel_w, panel_h, fullscreen);
+    }
+
+    // Helper: compute proportional target inside `work` from saved monitor-relative coordinates.
+    let project_rel = |work: DockRect| -> (i32, i32) {
+        if panel_cfg.free_rel_x >= 0 && panel_cfg.free_rel_y >= 0 {
+            let rx = if panel_cfg.monitor_work_w > 0 && panel_cfg.monitor_work_w != work.width() {
+                ((panel_cfg.free_rel_x as i64 * work.width().max(1) as i64)
+                    / panel_cfg.monitor_work_w as i64) as i32
+            } else {
+                panel_cfg.free_rel_x
+            };
+            let ry = if panel_cfg.monitor_work_h > 0 && panel_cfg.monitor_work_h != work.height() {
+                ((panel_cfg.free_rel_y as i64 * work.height().max(1) as i64)
+                    / panel_cfg.monitor_work_h as i64) as i32
+            } else {
+                panel_cfg.free_rel_y
+            };
+            (work.left + rx, work.top + ry)
+        } else {
+            (-1, -1)
+        }
+    };
+
+    // Case 1: Match remembered persistent monitor ID.
+    if !panel_cfg.monitor_id.is_empty() {
+        if let Some(mon) = monitors
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&panel_cfg.monitor_id))
+        {
+            let (tx, ty) = if panel_cfg.free_rel_x >= 0 && panel_cfg.free_rel_y >= 0 {
+                project_rel(mon.work_area)
+            } else {
+                (panel_cfg.free_x, panel_cfg.free_y)
+            };
+            return compute_free_flow_rect(mon.work_area, tx, ty, panel_w, panel_h, fullscreen);
+        }
+        // Saved monitor is no longer connected! Restore cleanly on the primary available monitor.
+        let (tx, ty) = project_rel(fallback_work);
+        return compute_free_flow_rect(fallback_work, tx, ty, panel_w, panel_h, fullscreen);
+    }
+
+    // Case 2: Legacy saved `(free_x, free_y)` without `monitor_id` — only honor if inside an active monitor.
+    if let Some(mon) = monitors.iter().find(|m| {
+        panel_cfg.free_x >= m.work_area.left
+            && panel_cfg.free_x < m.work_area.right
+            && panel_cfg.free_y >= m.work_area.top
+            && panel_cfg.free_y < m.work_area.bottom
+    }) {
+        return compute_free_flow_rect(
+            mon.work_area,
+            panel_cfg.free_x,
+            panel_cfg.free_y,
+            panel_w,
+            panel_h,
+            fullscreen,
+        );
+    }
+
+    // Obscure / disconnected / out-of-desktop coordinates: restore visibly on primary monitor!
+    compute_free_flow_rect(fallback_work, -1, -1, panel_w, panel_h, fullscreen)
+}
+
+/// Finds the active monitor containing `(x, y)` or nearest to it.
+pub fn monitor_for_point(
+    monitors: &[MonitorSnapshotInfo],
+    x: i32,
+    y: i32,
+) -> Option<&MonitorSnapshotInfo> {
+    if let Some(exact) = monitors.iter().find(|m| {
+        x >= m.work_area.left
+            && x < m.work_area.right
+            && y >= m.work_area.top
+            && y < m.work_area.bottom
+    }) {
+        return Some(exact);
+    }
+    monitors.iter().min_by_key(|m| {
+        let cx = x.clamp(m.work_area.left, m.work_area.right);
+        let cy = y.clamp(m.work_area.top, m.work_area.bottom);
+        let dx = (x - cx) as i64;
+        let dy = (y - cy) as i64;
+        dx * dx + dy * dy
+    })
+}
+
+/// Enumerates all active Windows monitors with persistent device IDs (`\\.\DISPLAYx`) and work areas.
+/// Primary monitor is always sorted first at index `0`.
+pub fn enumerate_monitors() -> Vec<MonitorSnapshotInfo> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(m, &mut info.monitorInfo as *mut _) }.as_bool() {
+            let list = unsafe { &mut *(l.0 as *mut Vec<MonitorSnapshotInfo>) };
+            let nul = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let id = String::from_utf16_lossy(&info.szDevice[..nul]);
+            let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+            let work_area = rect_to_dock_rect(info.monitorInfo.rcWork);
+            if work_area.is_valid() {
+                list.push(MonitorSnapshotInfo {
+                    id,
+                    index: 0,
+                    is_primary,
+                    work_area,
+                });
+            }
+        }
+        true.into()
+    }
+
+    let mut list = Vec::<MonitorSnapshotInfo>::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut list as *mut _ as isize),
+        );
+    }
+    list.sort_by_key(|m| (!m.is_primary, m.work_area.left, m.work_area.top));
+    for (idx, m) in list.iter_mut().enumerate() {
+        m.index = idx as u32;
+    }
+    list
+}
+
+/// Computes a Free-Flow HUD rectangle strictly clamped inside `work_area` so it NEVER hovers over the taskbar.
+pub fn compute_free_flow_rect(
+    work: DockRect,
+    free_x: i32,
+    free_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    fullscreen: bool,
+) -> PanelPlacement {
+    let w = panel_w.clamp(24, work.width().max(24));
+    let h = panel_h.clamp(20, work.height().max(20));
+    let max_x = (work.right - w).max(work.left);
+    let max_y = (work.bottom - h).max(work.top);
+    let left = if free_x == -1 && free_y == -1 {
+        // Sensible first-time position near bottom-right of work area (clear of taskbar)
+        (work.right - w - 24).clamp(work.left, max_x)
+    } else {
+        free_x.clamp(work.left, max_x)
+    };
+    let top = if free_x == -1 && free_y == -1 {
+        (work.bottom - h - 24).clamp(work.top, max_y)
+    } else {
+        free_y.clamp(work.top, max_y)
+    };
+    PanelPlacement {
+        visible: !fullscreen,
+        rect: DockRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        },
+        is_dock_active: false,
+        reason: if fullscreen {
+            PlacementReason::HiddenFullscreen
+        } else {
+            PlacementReason::FreeFlow
+        },
+    }
+}
+
+/// Returns the monitor work area (`rcWork`, excluding taskbar) nearest `(x, y)` or `fallback_monitor`.
+pub fn work_area_for_point(x: i32, y: i32, fallback_monitor: u32) -> DockRect {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    if x == -1 && y == -1 {
+        return work_area(fallback_monitor);
+    }
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() && info.rcWork.right > info.rcWork.left {
+            return rect_to_dock_rect(info.rcWork);
+        }
+    }
+    work_area(fallback_monitor)
+}
+
+fn work_area(wanted: u32) -> DockRect {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::core::BOOL;
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
+            let a = unsafe { &mut *(l.0 as *mut Vec<DockRect>) };
+            let r = rect_to_dock_rect(info.rcWork);
+            if info.dwFlags & 1 != 0 {
+                a.insert(0, r)
+            } else {
+                a.push(r)
+            }
+        }
+        true.into()
+    }
+    let mut v = Vec::<DockRect>::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut v as *mut _ as isize));
+    }
+    v.get(wanted as usize)
+        .or(v.first())
+        .copied()
+        .unwrap_or(DockRect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        })
+}
+fn screen(a: DockRect, c: &PanelConfig, w: i32, h: i32, fullscreen: bool) -> PanelPlacement {
+    let w = w.clamp(1, a.width().max(1));
+    let h = h.clamp(1, a.height().max(1));
+    let axis = |start: i32, end: i32, size: i32| {
+        let free = (end - start - size).max(0);
+        let gap = c.left_gap.clamp(0, free);
+        start
+            + match c.alignment.as_str() {
+                "center" => free / 2,
+                "right" | "bottom" => free - gap,
+                _ => gap,
+            }
+    };
+    let left = match c.edge.as_str() {
+        "left" => a.left,
+        "right" => a.right - w,
+        _ => axis(a.left, a.right, w),
+    };
+    let top = match c.edge.as_str() {
+        "left" | "right" => axis(a.top, a.bottom, h),
+        "top" => a.top,
+        _ => a.bottom - h,
+    };
+    PanelPlacement {
+        visible: !fullscreen,
+        rect: DockRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        },
+        is_dock_active: false,
+        reason: if fullscreen {
+            PlacementReason::HiddenFullscreen
+        } else {
+            PlacementReason::Screen
+        },
+    }
+}
+    #[test]
+    fn no_shell_uses_selected_edge_and_clamps() {
+        let area = DockRect {
+            left: -1200,
+            top: 10,
+            right: 0,
+            bottom: 900,
+        };
+        let mut cfg = PanelConfig::default();
+        cfg.alignment = "center".into();
+        cfg.edge = "top".into();
+        let p = screen(area, &cfg, 200, 42, false);
+        assert!(p.visible);
+        assert_eq!(p.rect.left, -700);
+        assert_eq!(p.rect.top, 10);
+        assert!(!screen(area, &cfg, 300, 100, true).visible);
+        cfg.edge = "right".into();
+        assert_eq!(screen(area, &cfg, 1500, 1100, false).rect, area);
+    }
+
+    #[test]
+    fn free_flow_clamps_strictly_inside_work_area_and_never_covers_taskbar() {
+        // 1920x1080 screen with 48px bottom taskbar -> work_area bottom is 1032
+        let work = DockRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // Attempting to drag onto the taskbar (y = 1050) clamps cleanly above y = 1032 - 36 = 996
+        let p = compute_free_flow_rect(work, 400, 1050, 220, 36, false);
+        assert!(p.visible);
+        assert_eq!(p.reason, PlacementReason::FreeFlow);
+        assert_eq!(p.rect.left, 400);
+        assert_eq!(p.rect.bottom, 1032);
+        assert_eq!(p.rect.top, 996);
+
+        // Attempting to drag past left/top edges clamps inside work area
+        let p2 = compute_free_flow_rect(work, -80, -40, 220, 36, false);
+        assert_eq!(p2.rect.left, 0);
+        assert_eq!(p2.rect.top, 0);
+
+        // First-time default (-1, -1) lands neatly in bottom-right above taskbar
+        let p3 = compute_free_flow_rect(work, -1, -1, 220, 36, false);
+        assert!(p3.rect.right <= work.right && p3.rect.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn free_flow_remembers_monitor_recovers_when_disconnected_and_never_leaves_desktop() {
+        let mon1 = MonitorSnapshotInfo {
+            id: r"\\.\DISPLAY1".into(),
+            index: 0,
+            is_primary: true,
+            work_area: DockRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            },
+        };
+        let mon2 = MonitorSnapshotInfo {
+            id: r"\\.\DISPLAY2".into(),
+            index: 1,
+            is_primary: false,
+            work_area: DockRect {
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1392,
+            },
+        };
+
+        // 1. Saved on DISPLAY2 at (2400, 300) -> restores accurately on DISPLAY2
+        let mut cfg = PanelConfig::default();
+        cfg.set_standalone_enabled(true);
+        cfg.monitor_id = r"\\.\DISPLAY2".into();
+        cfg.free_x = 2400;
+        cfg.free_y = 300;
+        cfg.free_rel_x = 480;
+        cfg.free_rel_y = 300;
+        cfg.monitor_work_w = 2560;
+        cfg.monitor_work_h = 1392;
+
+        let p_two = resolve_free_flow_across_monitors(&[mon1.clone(), mon2], &cfg, 260, 44, false);
+        assert!(p_two.visible);
+        assert_eq!(p_two.rect.left, 2400);
+        assert_eq!(p_two.rect.top, 300);
+
+        // 2. DISPLAY2 is unplugged -> cleanly recovers onto DISPLAY1 inside its work area
+        let p_one = resolve_free_flow_across_monitors(&[mon1.clone()], &cfg, 260, 44, false);
+        assert!(p_one.visible);
+        assert!(p_one.rect.left >= mon1.work_area.left);
+        assert!(p_one.rect.top >= mon1.work_area.top);
+        assert!(p_one.rect.right <= mon1.work_area.right);
+        assert!(p_one.rect.bottom <= mon1.work_area.bottom);
+
+        // 3. Stale obscure coordinates (-9999, 8888) without monitor_id -> resets visibly on DISPLAY1
+        let mut obscure = PanelConfig::default();
+        obscure.set_standalone_enabled(true);
+        obscure.free_x = -9999;
+        obscure.free_y = 8888;
+        let p_obs = resolve_free_flow_across_monitors(&[mon1.clone()], &obscure, 260, 44, false);
+        assert!(p_obs.visible);
+        assert!(p_obs.rect.left >= mon1.work_area.left && p_obs.rect.right <= mon1.work_area.right);
+        assert!(p_obs.rect.top >= mon1.work_area.top && p_obs.rect.bottom <= mon1.work_area.bottom);
+
+        // 4. Toggling Standalone HUD OFF -> ON resets saved location and monitor affinity
+        cfg.set_standalone_enabled(false);
+        assert_eq!(cfg.free_x, -1);
+        assert_eq!(cfg.free_y, -1);
+        assert!(cfg.monitor_id.is_empty());
+        cfg.set_standalone_enabled(true);
+        assert_eq!(cfg.free_x, -1);
+        assert!(cfg.monitor_id.is_empty());
+    }
 
 fn rect_to_dock_rect(r: RECT) -> DockRect {
     DockRect {
@@ -427,12 +925,18 @@ fn rect_to_dock_rect(r: RECT) -> DockRect {
 }
 
 fn find_window_w(class_name: &str) -> Option<HWND> {
-    let w: Vec<u16> = class_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let w: Vec<u16> = class_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe { FindWindowW(PCWSTR(w.as_ptr()), None).ok() }.filter(|h| !h.0.is_null())
 }
 
 fn find_child_w(parent: HWND, class_name: &str) -> Option<HWND> {
-    let w: Vec<u16> = class_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let w: Vec<u16> = class_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe { FindWindowExW(Some(parent), None, PCWSTR(w.as_ptr()), None).ok() }
         .filter(|h| !h.0.is_null())
 }
@@ -471,8 +975,8 @@ pub fn probe_system_taskbar(own_hwnds: &[isize]) -> SystemTaskbarBounds {
 pub fn is_fullscreen_foreground(own_hwnds: &[isize]) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
-            // Anything other than QUNS_ACCEPTS_NOTIFICATIONS indicates busy/D3D fullscreen/presentation mode.
-            if state != QUNS_ACCEPTS_NOTIFICATIONS {
+            // Focus Assist and a missing Explorer shell are not fullscreen.
+            if state == windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN {
                 return true;
             }
         }
@@ -552,9 +1056,32 @@ mod tests {
     }
 
     #[test]
+    fn dock_default_fallback_starts_after_left_island() {
+        let dock = sample_dock(false, false, false);
+        let cfg = PanelConfig::default();
+        let res = resolve_panel_placement(
+            Some(&dock),
+            |pid| pid == 4242,
+            &SystemTaskbarBounds::default(),
+            &cfg,
+            &TaskbarConfig::default(),
+            160,
+            36,
+        );
+        assert_eq!(
+            res.rect.left,
+            dock.left_island.unwrap().right + cfg.gap_from_island
+        );
+        assert!(res.visible && res.is_dock_active);
+    }
+
+    #[test]
     fn dock_anchor_left_of_right_island_with_clearance() {
         let dock = sample_dock(false, false, false);
-        let cfg = PanelConfig::default(); // Auto -> LeftOfRightIsland
+        let cfg = PanelConfig {
+            slot: 3,
+            ..PanelConfig::default()
+        };
         let res = resolve_panel_placement(
             Some(&dock),
             |pid| pid == 4242,

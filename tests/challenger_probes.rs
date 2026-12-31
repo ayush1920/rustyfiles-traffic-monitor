@@ -1,7 +1,8 @@
+#![cfg(windows)]
 use chrono::NaiveDate;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -51,7 +52,10 @@ fn make_temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn probe_antigravity_all_items_dpi_commands_ini_sync_and_mouse_events() {
-    let dll_path = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.dll");
+    let Some(dll_env) = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL") else {
+        return;
+    };
+    let dll_path = PathBuf::from(dll_env);
     if !dll_path.exists() {
         return;
     }
@@ -75,7 +79,7 @@ fn probe_antigravity_all_items_dpi_commands_ini_sync_and_mouse_events() {
         },
         ext,
     );
-    let idx = mgr.load_plugin_file(dll_path).expect("load AntigravityPlugin.dll");
+    let idx = mgr.load_plugin_file(&dll_path).expect("load AntigravityPlugin.dll");
     let snap = MonitorSnapshot {
         up_speed_bps: 8192,
         down_speed_bps: 65536,
@@ -635,10 +639,12 @@ fn probe_live_binary_cli_flags_apply_cli_settings_and_quit() {
     cfg.taskbar.show_taskbar_wnd = false;
     cfg.save_atomic(&cfg_dir.join("config.toml")).unwrap();
 
-    let dll_src = Path::new(r"D:\TrafficMonitor\plugins\AntigravityPlugin.dll");
-    let has_ag = dll_src.exists();
-    if has_ag {
-        std::fs::copy(dll_src, plugins_dir.join("AntigravityPlugin.dll")).unwrap();
+    let dll_src = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL").map(PathBuf::from);
+    let has_ag = dll_src.as_ref().is_some_and(|p| p.exists());
+    if let Some(ref src) = dll_src
+        && src.exists()
+    {
+        std::fs::copy(src, plugins_dir.join("AntigravityPlugin.dll")).unwrap();
     }
 
     let mut child = Command::new(exe_path())
@@ -666,6 +672,7 @@ fn probe_live_binary_cli_flags_apply_cli_settings_and_quit() {
         if let Ok(txt) = std::fs::read_to_string(&status_path)
             && let Ok(parsed) = serde_json::from_str::<ProbeRuntimeStatus>(&txt)
             && parsed.metrics_ticks >= 2
+            && (!has_ag || !parsed.plugins_loaded.is_empty())
         {
             ready = Some(parsed);
             break;

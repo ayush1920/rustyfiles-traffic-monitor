@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tm_core::{
-    AlertConfig, ColorRef, CpuMethod, DisplayItem, DisplayItemSet, DoubleClickAction, FontInfo,
-    HardwareItems, HistoryTrafficViewType, ItemOrderHelper, MemoryDisplay, PublicFormatSettings,
-    SpeedUnit, TaskbarItemColor,
+    AlertConfig, ColorRef, CpuMethod, DisplayItem, DisplayItemSet, DoubleClickAction,
+    DriveSpaceDisplay, FontInfo, HardwareItems, HistoryTrafficViewType, ItemOrderHelper,
+    MemoryDisplay, PublicFormatSettings, SpeedUnit, TaskbarItemColor,
 };
 
 #[derive(Debug, Error)]
@@ -22,12 +22,102 @@ pub enum ConfigError {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMaterial {
+    #[default]
+    Acrylic,
+    Mica,
+    Plain,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcrylicBlur {
+    Off,
+    #[default]
+    Light,
+    Full,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub theme: ThemeMode,
+    pub material: WindowMaterial,
+    pub acrylic_blur: AcrylicBlur,
+    /// Acrylic tint opacity percentage (`20..=95`).
+    pub tint_opacity: u8,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Auto,
+            material: WindowMaterial::Acrylic,
+            acrylic_blur: AcrylicBlur::Light,
+            tint_opacity: 52,
+        }
+    }
+}
+
+impl AppearanceConfig {
+    pub fn clamp_values(&mut self) {
+        self.tint_opacity = self.tint_opacity.clamp(20, 95);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DockAnchor {
     #[default]
     Auto,
     LeftOfRightIsland,
     RightOfLeftIsland,
     ScreenLeftEdge,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelPlacementMode {
+    /// Embedded natively inside RustyFiles Dock slot `1..=6` (with fallback to edge/taskbar when Dock is absent).
+    #[default]
+    Dock,
+    /// Detached standalone bar snapped to a screen edge (`top`/`bottom`/`left`/`right`).
+    EdgeSnap,
+    /// Free-flow draggable HUD placed anywhere inside the monitor work area (never overlaps taskbar).
+    FreeFlow,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowLayer {
+    /// Always floats above normal application windows (`HWND_TOPMOST`).
+    #[default]
+    AlwaysOnTop,
+    /// Regular Z-order alongside normal desktop windows (`HWND_NOTOPMOST`).
+    Normal,
+    /// Pinned directly on the desktop behind normal windows (Rainmeter-style, survives Win+D).
+    Desktop,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorBackend {
+    /// Automatically uses LibreHardwareMonitor helper (if available) merged with native OS/vendor sensors.
+    #[default]
+    Auto,
+    /// Prefer LibreHardwareMonitor helper + external LHM/HWiNFO telemetry.
+    LibreHardwareMonitor,
+    /// Pure native OS/vendor sensors only (NVML, AMD ADL, Storage WMI/IOCTL, ACPI/hwmon; never spawns helper).
+    Native,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +130,11 @@ pub struct GeneralConfig {
     pub hard_disk_name: String,
     pub cpu_core_name: String,
     pub hardware_monitor_item: u32,
+    pub sensor_backend: SensorBackend,
+    /// Logical drives selected for storage capacity display (e.g. `["C:", "D:"]`).
+    /// Empty means automatically show the primary fixed drive (or all fixed drives in tooltip).
+    pub selected_drives: Vec<String>,
+    pub drive_space_display: DriveSpaceDisplay,
     pub connections_hide: Vec<String>,
     pub show_notify_icon: bool,
     pub auto_run: bool,
@@ -56,6 +151,9 @@ impl Default for GeneralConfig {
             hard_disk_name: "_Total".to_string(),
             cpu_core_name: "Core Average".to_string(),
             hardware_monitor_item: HardwareItems::CPU,
+            sensor_backend: SensorBackend::Auto,
+            selected_drives: Vec::new(),
+            drive_space_display: DriveSpaceDisplay::Percentage,
             connections_hide: Vec::new(),
             show_notify_icon: true,
             auto_run: false,
@@ -89,6 +187,7 @@ pub struct MainWndConfig {
     pub show_more_info: bool,
     pub transparency: u8,
     pub always_on_top: bool,
+    pub window_layer: WindowLayer,
     pub lock_window_pos: bool,
     pub mouse_penetrate: bool,
     pub allow_out_of_border: bool,
@@ -120,6 +219,7 @@ impl Default for MainWndConfig {
             show_more_info: false,
             transparency: 80,
             always_on_top: true,
+            window_layer: WindowLayer::AlwaysOnTop,
             lock_window_pos: false,
             mouse_penetrate: false,
             allow_out_of_border: false,
@@ -219,8 +319,8 @@ impl Default for TaskbarConfig {
             plugin_display_items: Vec::new(),
             item_order: (0..DisplayItem::COUNT).collect(),
             font: FontInfo {
-                name: "Segoe UI Semibold".to_string(),
-                size: 11,
+                name: "Segoe UI".to_string(),
+                size: 9,
                 ..Default::default()
             },
             display_strings: default_display_strings(false),
@@ -251,7 +351,7 @@ impl Default for TaskbarConfig {
             taskbar_right_space_win11: 280,
             show_taskbar_wnd_in_secondary_display: false,
             secondary_display_index: 0,
-            auto_adapt_light_theme: false,
+            auto_adapt_light_theme: true,
             dark_default_style: 0,
             light_default_style: 3,
             auto_set_background_color: false,
@@ -286,13 +386,58 @@ impl TaskbarConfig {
     }
 }
 
+fn default_v2_missing() -> bool {
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelConfig {
+    /// Internal schema flag so legacy configs lacking `enable_dock` / `enable_standalone`
+    /// migrate cleanly once on load.
+    #[serde(default = "default_v2_missing")]
+    pub display_mode_v2: bool,
+    /// Independently enable RustyFiles Dock integration (`true` streams to Dock slot `1..=6`).
+    pub enable_dock: bool,
+    /// Independently enable the unified Standalone HUD window (works alongside or without Dock).
+    pub enable_standalone: bool,
     pub left_gap: i32,
     pub corner_radius: i32,
     pub opacity: u8,
     pub dock_anchor: DockAnchor,
+    /// Wire Dock slot (`0` when Dock is disabled; `1..=6` when Dock is enabled).
+    pub slot: u8,
+    /// Preferred RustyFiles Dock slot `1..=6` remembered across Dock toggles.
+    pub dock_slot: u8,
+    /// Standalone HUD placement mode (`FreeFlow` = drag freely anywhere; `EdgeSnap` = edge anchor).
+    pub placement_mode: PanelPlacementMode,
+    /// Standalone HUD Z-order (`AlwaysOnTop`, `Normal`, or Rainmeter-style `Desktop`).
+    pub window_layer: WindowLayer,
+    /// Saved Free-Flow desktop coordinates (`-1, -1` = auto-place cleanly on primary monitor).
+    pub free_x: i32,
+    pub free_y: i32,
+    /// Persistent Windows display device ID (e.g. `\\.\DISPLAY1`) that last hosted the HUD.
+    /// If missing after restart/crash/monitor change, HUD automatically recovers onto an active screen.
+    pub monitor_id: String,
+    /// Offset relative to `monitor_id`'s work-area origin (`-1` = unset).
+    pub free_rel_x: i32,
+    pub free_rel_y: i32,
+    /// Work-area dimensions of `monitor_id` when position was saved (for DPI/resolution recovery).
+    pub monitor_work_w: i32,
+    pub monitor_work_h: i32,
+    /// Unified Standalone HUD behaviors (merged from legacy Floating Window):
+    pub lock_position: bool,
+    pub mouse_penetrate: bool,
+    pub hide_when_fullscreen: bool,
+    pub show_more_info: bool,
+    /// Standalone HUD custom TrafficMonitor skin (empty = built-in DeskKeep Fluent card).
+    pub skin_selected: String,
+    pub skin_auto_adapt: bool,
+    pub skin_name_dark_mode: String,
+    pub skin_name_light_mode: String,
+    pub monitor: u32,
+    pub edge: String,
+    pub alignment: String,
     pub gap_from_island: i32,
     pub vertical_inset: i32,
     /// Fallback acrylic tint RGB (`0x00RRGGBB`, default `0x003D2F26` from Windhawk mod).
@@ -302,10 +447,35 @@ pub struct PanelConfig {
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
+            display_mode_v2: true,
+            enable_dock: true,
+            enable_standalone: false,
             left_gap: 12,
             corner_radius: 12,
             opacity: 0xD0,
             dock_anchor: DockAnchor::Auto,
+            slot: 1,
+            dock_slot: 1,
+            placement_mode: PanelPlacementMode::FreeFlow,
+            window_layer: WindowLayer::AlwaysOnTop,
+            free_x: -1,
+            free_y: -1,
+            monitor_id: String::new(),
+            free_rel_x: -1,
+            free_rel_y: -1,
+            monitor_work_w: 0,
+            monitor_work_h: 0,
+            lock_position: false,
+            mouse_penetrate: false,
+            hide_when_fullscreen: true,
+            show_more_info: false,
+            skin_selected: String::new(),
+            skin_auto_adapt: false,
+            skin_name_dark_mode: String::new(),
+            skin_name_light_mode: String::new(),
+            monitor: 0,
+            edge: "auto".into(),
+            alignment: "left".into(),
             gap_from_island: 8,
             vertical_inset: 4,
             acrylic_tint_rgb: 0x003D_2F26,
@@ -314,12 +484,172 @@ impl Default for PanelConfig {
 }
 
 impl PanelConfig {
+    /// Clears all saved Free-Flow coordinates and monitor affinity so the Standalone HUD
+    /// restores to a guaranteed-visible position on the primary monitor.
+    pub fn reset_position(&mut self) {
+        self.free_x = -1;
+        self.free_y = -1;
+        self.free_rel_x = -1;
+        self.free_rel_y = -1;
+        self.monitor_id.clear();
+        self.monitor_work_w = 0;
+        self.monitor_work_h = 0;
+        self.monitor = 0;
+    }
+
+    /// Independently toggles RustyFiles Dock integration without affecting `enable_standalone`.
+    pub fn set_dock_enabled(&mut self, enabled: bool) {
+        self.display_mode_v2 = true;
+        self.enable_dock = enabled;
+        if self.dock_slot == 0 || self.dock_slot > 6 {
+            self.dock_slot = 1;
+        }
+        self.slot = if enabled { self.dock_slot } else { 0 };
+    }
+
+    /// Independently toggles the Standalone HUD and resets its saved position whenever toggled,
+    /// guaranteeing the HUD is always immediately visible even if monitors changed while hidden.
+    pub fn set_standalone_enabled(&mut self, enabled: bool) {
+        self.display_mode_v2 = true;
+        if self.enable_standalone != enabled {
+            self.enable_standalone = enabled;
+            self.reset_position();
+        }
+        if enabled && self.placement_mode == PanelPlacementMode::Dock {
+            self.placement_mode = PanelPlacementMode::FreeFlow;
+        }
+    }
+
+    /// Returns the active RustyFiles Dock wire slot (`1..=6`) when Dock is enabled, else `0`.
+    pub fn effective_dock_slot(&self) -> u8 {
+        if self.enable_dock && self.slot > 0 {
+            self.slot.clamp(1, 6)
+        } else if self.enable_dock {
+            self.dock_slot.clamp(1, 6)
+        } else {
+            0
+        }
+    }
+
     pub fn clamp_values(&mut self) {
         self.left_gap = self.left_gap.clamp(0, 100);
-        self.corner_radius = self.corner_radius.max(0);
+        self.corner_radius = self.corner_radius.clamp(0, 24);
         self.opacity = self.opacity.clamp(32, 240);
         self.gap_from_island = self.gap_from_island.clamp(0, 100);
         self.vertical_inset = self.vertical_inset.clamp(0, 20);
+        if self.slot > 6 {
+            self.slot = 1;
+        }
+        if self.dock_slot == 0 || self.dock_slot > 6 {
+            self.dock_slot = if (1..=6).contains(&self.slot) {
+                self.slot
+            } else {
+                1
+            };
+        }
+        if self.display_mode_v2 {
+            if self.enable_dock {
+                if self.slot == 0 {
+                    // Explicit `slot = 0` mutation switches dock off and standalone on.
+                    self.enable_dock = false;
+                    self.enable_standalone = true;
+                } else {
+                    self.dock_slot = self.slot;
+                }
+            } else {
+                self.slot = 0;
+            }
+            if self.enable_standalone && self.placement_mode == PanelPlacementMode::Dock {
+                self.placement_mode = PanelPlacementMode::FreeFlow;
+            }
+        }
+    }
+
+    /// Standalone HUD placement mode (`FreeFlow` or `EdgeSnap`).
+    pub fn effective_standalone_mode(&self) -> PanelPlacementMode {
+        if self.placement_mode == PanelPlacementMode::EdgeSnap {
+            PanelPlacementMode::EdgeSnap
+        } else {
+            PanelPlacementMode::FreeFlow
+        }
+    }
+
+    pub fn effective_placement_mode(&self) -> PanelPlacementMode {
+        if self.enable_standalone {
+            self.effective_standalone_mode()
+        } else if self.enable_dock && self.slot > 0 {
+            PanelPlacementMode::Dock
+        } else if self.slot == 0 {
+            self.effective_standalone_mode()
+        } else {
+            PanelPlacementMode::Dock
+        }
+    }
+
+    /// Returns `(segment, at_end)` where `segment` is `0` = Left, `1` = Center, `2` = Right.
+    pub fn dock_slot_parts(&self) -> (u8, bool) {
+        let s = if (1..=6).contains(&self.slot) {
+            self.slot
+        } else {
+            self.dock_slot.clamp(1, 6)
+        };
+        match s {
+            4 => (0, true),
+            5 => (1, false),
+            2 => (1, true),
+            6 => (2, false),
+            3 => (2, true),
+            _ => (0, false),
+        }
+    }
+
+    /// Maps `(segment, at_end)` to wire slot `1..=6` (keeping `1, 2, 3` backward-compatible)
+    /// without disabling an independently enabled Standalone HUD.
+    pub fn set_dock_slot(&mut self, segment: u8, at_end: bool) {
+        self.display_mode_v2 = true;
+        self.enable_dock = true;
+        let wire = match (segment.min(2), at_end) {
+            (0, false) => 1,
+            (0, true) => 4,
+            (1, false) => 5,
+            (1, true) => 2,
+            (_, false) => 6,
+            (_, true) => 3,
+        };
+        self.dock_slot = wire;
+        self.slot = wire;
+    }
+
+    pub fn slot_label(&self) -> &'static str {
+        let dock_on = self.enable_dock && self.slot > 0;
+        if dock_on && self.enable_standalone {
+            return "Dock + Standalone HUD";
+        }
+        if dock_on {
+            return match self.slot {
+                1 => "Dock · Left Start",
+                4 => "Dock · Left End",
+                5 => "Dock · Center Start",
+                2 => "Dock · Center End",
+                6 => "Dock · Right Start",
+                3 => "Dock · Right End",
+                _ => "Dock",
+            };
+        }
+        if self.enable_standalone {
+            return match self.effective_standalone_mode() {
+                PanelPlacementMode::FreeFlow => match self.window_layer {
+                    WindowLayer::Desktop => "Free-Flow · Desktop",
+                    WindowLayer::Normal => "Free-Flow · Normal",
+                    WindowLayer::AlwaysOnTop => "Free-Flow · On Top",
+                },
+                PanelPlacementMode::EdgeSnap | PanelPlacementMode::Dock => "Standalone",
+            };
+        }
+        if self.enable_dock && self.slot == 0 {
+            return "Standalone";
+        }
+        "Tray Only"
     }
 }
 
@@ -345,12 +675,15 @@ impl Default for HistoryConfig {
 #[serde(default)]
 pub struct PluginsConfig {
     pub disabled: Vec<String>,
+    /// Only for trusted legacy plugins that require native window handles.
+    pub in_process: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub version: u32,
+    pub appearance: AppearanceConfig,
     pub general: GeneralConfig,
     pub connection: ConnectionConfig,
     pub main_wnd: MainWndConfig,
@@ -359,6 +692,7 @@ pub struct AppConfig {
     pub history: HistoryConfig,
     pub alerts: AlertConfig,
     pub plugins: PluginsConfig,
+    pub providers: crate::Providers,
     pub debug_log: bool,
 }
 
@@ -366,6 +700,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             version: 1,
+            appearance: AppearanceConfig::default(),
             general: GeneralConfig::default(),
             connection: ConnectionConfig::default(),
             main_wnd: MainWndConfig::default(),
@@ -374,6 +709,7 @@ impl Default for AppConfig {
             history: HistoryConfig::default(),
             alerts: AlertConfig::default(),
             plugins: PluginsConfig::default(),
+            providers: crate::Providers::default(),
             debug_log: false,
         }
     }
@@ -417,10 +753,88 @@ impl AppConfig {
     }
 
     pub fn normalize(&mut self) {
+        self.appearance.clamp_values();
         self.general.monitor_time_span_ms = self.general.monitor_time_span_ms.clamp(200, 30_000);
         self.main_wnd.transparency = self.main_wnd.transparency.clamp(10, 100);
+        if !self.main_wnd.always_on_top && self.main_wnd.window_layer == WindowLayer::AlwaysOnTop {
+            self.main_wnd.window_layer = WindowLayer::Normal;
+        }
+        self.main_wnd.always_on_top = self.main_wnd.window_layer == WindowLayer::AlwaysOnTop;
         self.taskbar.clamp_margins();
+
+        // One-time seamless migration from legacy config files lacking `display_mode_v2`.
+        if !self.panel.display_mode_v2 {
+            let legacy_dock = self.panel.slot >= 1
+                && self.panel.placement_mode != PanelPlacementMode::EdgeSnap
+                && self.panel.edge == "auto";
+            let legacy_standalone = (self.panel.slot == 0
+                || self.panel.placement_mode == PanelPlacementMode::EdgeSnap
+                || self.panel.edge != "auto")
+                || !self.main_wnd.hide_main_window;
+            self.panel.enable_dock = legacy_dock;
+            self.panel.enable_standalone = legacy_standalone;
+            self.panel.dock_slot = if (1..=6).contains(&self.panel.slot) {
+                self.panel.slot
+            } else {
+                1
+            };
+            if self.panel.placement_mode == PanelPlacementMode::Dock {
+                self.panel.placement_mode = if self.panel.edge != "auto" && self.panel.slot == 0 {
+                    PanelPlacementMode::EdgeSnap
+                } else {
+                    PanelPlacementMode::FreeFlow
+                };
+            }
+            self.panel.lock_position |= self.main_wnd.lock_window_pos;
+            self.panel.mouse_penetrate |= self.main_wnd.mouse_penetrate;
+            self.panel.hide_when_fullscreen = self.main_wnd.hide_main_wnd_when_fullscreen;
+            self.panel.show_more_info |= self.main_wnd.show_more_info;
+            if self.panel.skin_selected.is_empty() && !self.main_wnd.skin_selected.is_empty() {
+                self.panel.skin_selected = self.main_wnd.skin_selected.clone();
+                self.panel.skin_auto_adapt = self.main_wnd.skin_auto_adapt;
+                self.panel.skin_name_dark_mode = self.main_wnd.skin_name_dark_mode.clone();
+                self.panel.skin_name_light_mode = self.main_wnd.skin_name_light_mode.clone();
+            }
+            self.panel.display_mode_v2 = true;
+        }
         self.panel.clamp_values();
+    }
+
+    /// Resolves effective theme/material look combining RustyFiles `look.json` with user's Appearance settings.
+    pub fn effective_look(&self, base: &crate::LookConfig) -> crate::LookConfig {
+        let mut out = base.clone();
+        match self.appearance.theme {
+            ThemeMode::Auto => {}
+            ThemeMode::Dark => out.theme = "dark".to_string(),
+            ThemeMode::Light => out.theme = "light".to_string(),
+        }
+        out.material = match self.appearance.material {
+            WindowMaterial::Acrylic => crate::LookMaterial::Acrylic,
+            WindowMaterial::Mica => crate::LookMaterial::Mica,
+            WindowMaterial::Plain => crate::LookMaterial::Solid,
+        };
+        if out.is_dark() {
+            out.colors.window = if self.appearance.material == WindowMaterial::Plain {
+                "#1A1C1E".to_string()
+            } else {
+                "#121416".to_string()
+            };
+            out.colors.card = "#202327".to_string();
+            out.colors.content = "#24272B".to_string();
+            out.colors.border = "#2E3238".to_string();
+            out.colors.text = "#E2E2E5".to_string();
+            out.colors.text_secondary = "#A6ACB3".to_string();
+            out.accent = "#6E95B8".to_string();
+        } else {
+            out.colors.window = "#F9F9FC".to_string();
+            out.colors.card = "#FFFFFF".to_string();
+            out.colors.content = "#EEEDF0".to_string();
+            out.colors.border = "#C2C7CE".to_string();
+            out.colors.text = "#1A1C1E".to_string();
+            out.colors.text_secondary = "#42474D".to_string();
+            out.accent = "#3A6282".to_string();
+        }
+        out
     }
 
     pub fn hardware_items(&self) -> HardwareItems {
@@ -472,6 +886,14 @@ pub fn default_display_strings(is_main_window: bool) -> BTreeMap<String, String>
 }
 
 pub fn default_config_dir() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        return std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+            })
+            .join("traffic-monitor");
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("rustyfiles-traffic-monitor");
     }
@@ -492,17 +914,21 @@ pub fn resolve_config_dir(cli_override: Option<&Path>) -> PathBuf {
 
 pub fn detect_legacy_ini_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let p = PathBuf::from(appdata)
-            .join("TrafficMonitor")
-            .join("config.ini");
+    if let Some(env_path) = std::env::var_os("TRAFFICMONITOR_LEGACY_INI")
+        && !env_path.is_empty()
+    {
+        let p = PathBuf::from(env_path);
         if p.exists() {
             out.push(p);
         }
     }
-    let d_drive = PathBuf::from(r"D:\TrafficMonitor\config.ini");
-    if d_drive.exists() && !out.contains(&d_drive) {
-        out.push(d_drive);
+    for env_key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let p = PathBuf::from(base).join("TrafficMonitor").join("config.ini");
+            if p.exists() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
     }
     out
 }

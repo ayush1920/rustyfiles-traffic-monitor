@@ -141,11 +141,36 @@ impl HistoryTrafficFile {
     }
 
     pub fn load_with_today(path: &Path, today: NaiveDate) -> Result<Self, HistoryError> {
-        if !path.exists() {
+        let bak = bak_path_for(path);
+        let mut primary = if path.exists() {
+            match std::fs::read_to_string(path) {
+                Ok(content) => Self::parse_str(&content, today),
+                Err(err) => {
+                    if bak.exists()
+                        && let Ok(bak_content) = std::fs::read_to_string(&bak)
+                    {
+                        Self::parse_str(&bak_content, today)
+                    } else {
+                        return Err(HistoryError::Io(err));
+                    }
+                }
+            }
+        } else if bak.exists() {
+            let bak_content = std::fs::read_to_string(&bak)?;
+            Self::parse_str(&bak_content, today)
+        } else {
             return Ok(Self::new(today));
+        };
+
+        // Reconcile against `.bak` shadow file so partial writes or truncated files never lose records or volume.
+        if bak.exists()
+            && let Ok(bak_content) = std::fs::read_to_string(&bak)
+        {
+            let backup = Self::parse_str(&bak_content, today);
+            primary.merge(&backup, true, today);
         }
-        let content = std::fs::read_to_string(path)?;
-        Ok(Self::parse_str(&content, today))
+        primary.last_saved_total_bytes = primary.today_total_bytes();
+        Ok(primary)
     }
 
     pub fn parse_str(content: &str, today: NaiveDate) -> Self {
@@ -209,6 +234,16 @@ impl HistoryTrafficFile {
             let _ = std::fs::remove_file(&tmp);
             return Err(HistoryError::Io(err));
         }
+        // Maintain an atomic `.bak` shadow copy whenever we have meaningful traffic data.
+        if self.today_traffic.total_kb() > 0 || !self.history_traffics.is_empty() {
+            let bak = bak_path_for(path);
+            let bak_tmp = tmp_path_for(&bak);
+            if std::fs::write(&bak_tmp, data.as_bytes()).is_ok()
+                && std::fs::rename(&bak_tmp, &bak).is_err()
+            {
+                let _ = std::fs::remove_file(&bak_tmp);
+            }
+        }
         self.last_saved_total_bytes = self.today_total_bytes();
         Ok(())
     }
@@ -245,11 +280,16 @@ impl HistoryTrafficFile {
         self.today_up_bytes.saturating_add(self.today_down_bytes)
     }
 
-    /// Returns `true` if delta since last save is >= `threshold_bytes` (e.g., 10 MiB).
+    /// Returns `true` if delta since last save is >= `threshold_bytes`.
     pub const fn should_autosave(&self, threshold_bytes: u64) -> bool {
         self.today_total_bytes()
             .saturating_sub(self.last_saved_total_bytes)
             >= threshold_bytes
+    }
+
+    /// Returns `true` if any unsaved traffic has accumulated since the last save.
+    pub const fn has_unsaved_traffic(&self) -> bool {
+        self.today_total_bytes() > self.last_saved_total_bytes
     }
 
     /// Adds traffic bytes for `current_date`, automatically rolling over if the date advanced.
@@ -295,33 +335,35 @@ impl HistoryTrafficFile {
     pub fn merge(&mut self, other: &HistoryTrafficFile, ignore_same_data: bool, today: NaiveDate) {
         let today_tuple = (today.year(), today.month(), today.day());
         if self.today_traffic.date_tuple() == other.today_traffic.date_tuple() {
-            if ignore_same_data {
-                self.today_traffic.up_kb =
-                    self.today_traffic.up_kb.max(other.today_traffic.up_kb);
-                self.today_traffic.down_kb =
-                    self.today_traffic.down_kb.max(other.today_traffic.down_kb);
+            reconcile_record(&mut self.today_traffic, &other.today_traffic, ignore_same_data);
+        } else if other.today_traffic.date_tuple() <= today_tuple
+            && other.today_traffic.total_kb() > 0
+        {
+            if let Some(existing) = self
+                .history_traffics
+                .iter_mut()
+                .find(|e| e.date_tuple() == other.today_traffic.date_tuple())
+            {
+                reconcile_record(existing, &other.today_traffic, ignore_same_data);
             } else {
-                self.today_traffic.up_kb = self
-                    .today_traffic
-                    .up_kb
-                    .saturating_add(other.today_traffic.up_kb);
-                self.today_traffic.down_kb = self
-                    .today_traffic
-                    .down_kb
-                    .saturating_add(other.today_traffic.down_kb);
+                self.history_traffics.push(other.today_traffic.clone());
             }
         }
 
         for rec in &other.history_traffics {
-            if rec.date_tuple() > today_tuple {
+            if rec.date_tuple() > today_tuple || rec.total_kb() == 0 {
                 continue;
             }
-            if ignore_same_data
-                && self
-                    .history_traffics
-                    .iter()
-                    .any(|e| e.date_tuple() == rec.date_tuple())
+            if rec.date_tuple() == self.today_traffic.date_tuple() {
+                reconcile_record(&mut self.today_traffic, rec, ignore_same_data);
+                continue;
+            }
+            if let Some(existing) = self
+                .history_traffics
+                .iter_mut()
+                .find(|e| e.date_tuple() == rec.date_tuple())
             {
+                reconcile_record(existing, rec, ignore_same_data);
                 continue;
             }
             self.history_traffics.push(rec.clone());
@@ -391,8 +433,26 @@ impl HistoryTrafficFile {
             self.today_traffic = HistoryTraffic::for_date(today);
         }
 
-        self.today_up_bytes = self.today_traffic.up_kb.saturating_mul(1024);
-        self.today_down_bytes = self.today_traffic.down_kb.saturating_mul(1024);
+        let rem_up = if self.today_up_bytes / 1024 == self.today_traffic.up_kb {
+            self.today_up_bytes % 1024
+        } else {
+            0
+        };
+        let rem_down = if self.today_down_bytes / 1024 == self.today_traffic.down_kb {
+            self.today_down_bytes % 1024
+        } else {
+            0
+        };
+        self.today_up_bytes = self
+            .today_traffic
+            .up_kb
+            .saturating_mul(1024)
+            .saturating_add(rem_up);
+        self.today_down_bytes = self
+            .today_traffic
+            .down_kb
+            .saturating_mul(1024)
+            .saturating_add(rem_down);
         self.today_traffic.mixed = false;
     }
 
@@ -558,9 +618,47 @@ fn format_history_line(rec: &HistoryTraffic) -> String {
     }
 }
 
+fn reconcile_record(dst: &mut HistoryTraffic, src: &HistoryTraffic, ignore_same_data: bool) {
+    if ignore_same_data {
+        match (dst.mixed, src.mixed) {
+            (false, false) => {
+                dst.up_kb = dst.up_kb.max(src.up_kb);
+                dst.down_kb = dst.down_kb.max(src.down_kb);
+            }
+            (true, false) => {
+                // Upgrade legacy mixed total to split up/down when split total is at least as complete.
+                if src.total_kb() >= dst.total_kb() {
+                    dst.up_kb = src.up_kb;
+                    dst.down_kb = src.down_kb;
+                    dst.mixed = false;
+                }
+            }
+            (false, true) => {
+                if src.total_kb() > dst.total_kb() {
+                    let extra = src.total_kb() - dst.total_kb();
+                    dst.down_kb = dst.down_kb.saturating_add(extra);
+                }
+            }
+            (true, true) => {
+                dst.down_kb = dst.down_kb.max(src.down_kb);
+            }
+        }
+    } else {
+        dst.up_kb = dst.up_kb.saturating_add(src.up_kb);
+        dst.down_kb = dst.down_kb.saturating_add(src.down_kb);
+        dst.mixed = dst.mixed && src.mixed;
+    }
+}
+
 fn tmp_path_for(path: &Path) -> std::path::PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".tmp");
+    std::path::PathBuf::from(os)
+}
+
+fn bak_path_for(path: &Path) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
     std::path::PathBuf::from(os)
 }
 
@@ -651,10 +749,13 @@ lines: \"4\"
 
     #[test]
     fn real_history_dat_if_present() {
-        let path = Path::new(r"D:\TrafficMonitor\history_traffic.dat");
+        let Some(path) = std::env::var_os("TRAFFICMONITOR_TEST_HISTORY") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
         if path.exists() {
             let today = Local::now().date_naive();
-            let loaded = HistoryTrafficFile::load_with_today(path, today).unwrap();
+            let loaded = HistoryTrafficFile::load_with_today(&path, today).unwrap();
             assert!(loaded.total_record_count() >= 1);
         }
     }
@@ -680,5 +781,59 @@ lines: \"3\"
         assert_eq!(grid[0][2].day, 1);
         let dec27 = grid.iter().flatten().find(|c| c.day == 27).unwrap();
         assert_eq!(dec27.total_kb, 30);
+    }
+
+    #[test]
+    fn reconcile_partial_historical_days_and_bak_shadow_recovery() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let rust_partial = "\
+lines: \"3\"
+2026/12/29 277505/1707609
+2026/12/28 3623729/13175096
+2026/12/27 1436308/12616587
+";
+        let orig_partial = "\
+lines: \"3\"
+2026/12/29 277143/1669273
+2026/12/28 3662192/13341163
+2026/12/27 1436308/12616587
+";
+        let mut a = HistoryTrafficFile::parse_str(rust_partial, today);
+        // Add 700 sub-KB remainder bytes in memory before reconciliation
+        a.add_today_traffic_bytes(700, 900, today);
+        let b = HistoryTrafficFile::parse_str(orig_partial, today);
+
+        a.merge(&b, true, today);
+        // Today keeps higher Rust KB + sub-KB remainder
+        assert_eq!(a.today_traffic().up_kb, 277505);
+        assert_eq!(a.today_traffic().down_kb, 1707609);
+        assert_eq!(a.today_up_bytes(), 277505 * 1024 + 700);
+        assert_eq!(a.today_down_bytes(), 1707609 * 1024 + 900);
+        // Yesterday (2026/12/28) upgrades to higher Orig KB without double-counting!
+        assert_eq!(a.history_traffics()[0].date_tuple(), (2026, 12, 28));
+        assert_eq!(a.history_traffics()[0].up_kb, 3662192);
+        assert_eq!(a.history_traffics()[0].down_kb, 13341163);
+        // 2026/12/27 unchanged (not doubled)
+        assert_eq!(a.history_traffics()[1].up_kb, 1436308);
+        assert_eq!(a.history_traffics()[1].down_kb, 12616587);
+
+        // Verify .bak shadow backup creation and automatic recovery if primary is truncated
+        let dir = std::env::temp_dir().join("tm_core_history_bak_recovery");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dat = dir.join("history_traffic.dat");
+        let bak = dir.join("history_traffic.dat.bak");
+
+        a.save(&dat).unwrap();
+        assert!(bak.exists(), "expected .bak shadow backup to be written");
+
+        // Simulate truncated primary file missing historical days
+        std::fs::write(&dat, "lines: \"1\"\n2026/12/29 100/200\n").unwrap();
+        let recovered = HistoryTrafficFile::load_with_today(&dat, today).unwrap();
+        assert_eq!(recovered.total_record_count(), 3);
+        assert_eq!(recovered.today_traffic().up_kb, 277505);
+        assert_eq!(recovered.history_traffics()[0].down_kb, 13341163);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

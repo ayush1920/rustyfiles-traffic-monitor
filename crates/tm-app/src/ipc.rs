@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ASFW_ANY, FindWindowW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     WM_COPYDATA,
 };
 use windows::core::PCWSTR;
@@ -15,6 +17,8 @@ pub const IPC_COPYDATA_MAGIC: usize = 0x5246_544D; // "RFTM"
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     OpenSettings,
+    Place(u8),
+    Attach(std::path::PathBuf),
     Quit,
     Uninstall,
     ApplyCli {
@@ -162,7 +166,10 @@ mod tests {
         assert_eq!(IpcCommand::decode_bytes(&bytes), Some(cmd));
 
         let q = IpcCommand::Quit;
-        assert_eq!(IpcCommand::decode_bytes(&q.encode_bytes()), Some(IpcCommand::Quit));
+        assert_eq!(
+            IpcCommand::decode_bytes(&q.encode_bytes()),
+            Some(IpcCommand::Quit)
+        );
 
         let dir_a = PathBuf::from(r"C:\Temp\instance_a");
         let dir_b = PathBuf::from(r"C:\Temp\instance_b");
