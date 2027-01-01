@@ -611,10 +611,19 @@ impl LayeredSurface {
     }
 
     pub fn present_layered(&self, hwnd: HWND, x: i32, y: i32, global_alpha: u8) -> bool {
+        self.present_layered_ex(hwnd, Some(POINT { x, y }), global_alpha)
+    }
+
+    /// Updates the layered bitmap without moving the window. Child taskbar windows
+    /// must keep the client position already applied with `SetWindowPos`.
+    pub fn present_layered_keep_pos(&self, hwnd: HWND, global_alpha: u8) -> bool {
+        self.present_layered_ex(hwnd, None, global_alpha)
+    }
+
+    fn present_layered_ex(&self, hwnd: HWND, dst: Option<POINT>, global_alpha: u8) -> bool {
         if hwnd.0.is_null() {
             return false;
         }
-        let pt_dst = POINT { x, y };
         let size = SIZE {
             cx: self.width,
             cy: self.height,
@@ -631,7 +640,7 @@ impl LayeredSurface {
             UpdateLayeredWindow(
                 hwnd,
                 None,
-                Some(&pt_dst),
+                dst.as_ref().map(|p| p as *const POINT),
                 Some(&size),
                 Some(self.hdc),
                 Some(&pt_src),

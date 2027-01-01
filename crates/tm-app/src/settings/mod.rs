@@ -2,7 +2,7 @@
 //!
 //! 4 cohesive tabs:
 //! - Tab 0 (`appearance`): Live WYSIWYG preview, DeskKeep-aligned Surface & Theme, Typography, Frame.
-//! - Tab 1 (`hud_dock`): Independent RustyFiles Dock & Standalone HUD toggles, merged Floating
+//! - Tab 1 (`hud_dock`): Independent RustyFiles Dock, Standalone HUD, and Taskbar Window toggles, merged Floating
 //!   capabilities (custom TrafficMonitor skins, click-through, lock, fullscreen hide, expanded skin),
 //!   multi-monitor Free-Flow / Edge Snap with reset-on-toggle safety, Display Items, Layout, Interaction.
 //! - Tab 2 (`plugins`): Capability-driven AI Quota Providers (Auto/Manual creds), Legacy DLLs, Portable.

@@ -301,7 +301,7 @@ pub fn show_context_menu(
                 MF_STRING
             },
             ID_SHOW_PANEL as usize,
-            "Show Detached Panel",
+            "Show Taskbar Window",
         );
         append_str(
             root,

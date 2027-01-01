@@ -99,7 +99,7 @@ pub(super) fn draw_tab_hud_dock(
         y,
         cw,
         "Display Outputs",
-        "Enable RustyFiles Dock, Standalone HUD, or both independently",
+        "Enable RustyFiles Dock, Standalone HUD, Taskbar Window, or any combination",
     );
     let dock_rows = if dock_on { 3 } else { 1 };
     let dock_h = dock_rows as f32 * 46.0 + 12.0;
@@ -115,8 +115,6 @@ pub(super) fn draw_tab_hud_dock(
     );
     if ui.toggle(ix + iw - 40.0, ry + 7.0, dock_on) {
         st.draft.panel.set_dock_enabled(!dock_on);
-        st.draft.taskbar.show_taskbar_wnd =
-            st.draft.panel.enable_dock || st.draft.panel.enable_standalone;
     }
     if dock_on {
         ry += 46.0;
@@ -196,8 +194,6 @@ pub(super) fn draw_tab_hud_dock(
     );
     if ui.toggle(ix + iw - 40.0, ry + 7.0, hud_on) {
         st.draft.panel.set_standalone_enabled(!hud_on);
-        st.draft.taskbar.show_taskbar_wnd =
-            st.draft.panel.enable_dock || st.draft.panel.enable_standalone;
     }
 
     if hud_on {
@@ -456,6 +452,136 @@ pub(super) fn draw_tab_hud_dock(
         }
     }
     y += hud_h + 16.0;
+
+    // ---- Group 1C: Explorer Taskbar Window ----
+    let tb_on = st.draft.taskbar.show_taskbar_wnd;
+    let tb_h = if tb_on { 8.0 * 46.0 + 12.0 } else { 46.0 + 12.0 };
+    ui.section_card(RectF::new(pad, y, cw, tb_h));
+    ry = y + 8.0;
+    ui.row_label(
+        ix,
+        ry,
+        iw - 70.0,
+        "Show Taskbar Window",
+        "Embed a compact 2-line meter in the Explorer taskbar",
+    );
+    if ui.toggle(ix + iw - 40.0, ry + 7.0, tb_on) {
+        st.draft.taskbar.show_taskbar_wnd = !tb_on;
+        st.draft.taskbar.taskbar_wnd_schema = true;
+    }
+    if tb_on {
+        ry += 46.0;
+        ui.divider(ix, ry - 6.0, iw);
+        ui.row_label(
+            ix,
+            ry,
+            iw - 214.0,
+            "Taskbar Side",
+            "Right is the default; Win11 left-aligned bars keep the window on the right",
+        );
+        if let Some(m) = ui.segmented(
+            RectF::new(ix + iw - 206.0, ry + 3.0, 206.0, 28.0),
+            &["Right", "Left"],
+            usize::from(st.draft.taskbar.tbar_wnd_on_left),
+        ) {
+            st.draft.taskbar.tbar_wnd_on_left = m == 1;
+        }
+        ry += 46.0;
+        ui.divider(ix, ry - 6.0, iw);
+        ui.row_label(
+            ix,
+            ry,
+            iw - 70.0,
+            "Snap Next To Start",
+            "Place a left-side window beside the Start button",
+        );
+        if ui.toggle(ix + iw - 40.0, ry + 7.0, st.draft.taskbar.tbar_wnd_snap) {
+            st.draft.taskbar.tbar_wnd_snap = !st.draft.taskbar.tbar_wnd_snap;
+        }
+        ry += 46.0;
+        ui.divider(ix, ry - 6.0, iw);
+        ui.row_label(
+            ix,
+            ry,
+            iw - 70.0,
+            "Avoid Widgets Overlap",
+            "Leave Win11 widget space when the taskbar is left-aligned",
+        );
+        if ui.toggle(
+            ix + iw - 40.0,
+            ry + 7.0,
+            st.draft.taskbar.avoid_overlap_with_widgets,
+        ) {
+            st.draft.taskbar.avoid_overlap_with_widgets =
+                !st.draft.taskbar.avoid_overlap_with_widgets;
+        }
+        ry += 46.0;
+        ui.divider(ix, ry - 6.0, iw);
+        ui.row_label(
+            ix,
+            ry,
+            iw - 70.0,
+            "Secondary Display",
+            "Show the taskbar window on a secondary monitor instead of the primary bar",
+        );
+        if ui.toggle(
+            ix + iw - 40.0,
+            ry + 7.0,
+            st.draft.taskbar.show_taskbar_wnd_in_secondary_display,
+        ) {
+            st.draft.taskbar.show_taskbar_wnd_in_secondary_display =
+                !st.draft.taskbar.show_taskbar_wnd_in_secondary_display;
+        }
+        ry += 46.0;
+        ui.divider(ix, ry - 6.0, iw);
+        ui.row_label(
+            ix,
+            ry,
+            iw - 130.0,
+            "Secondary Display Index",
+            "Zero-based secondary taskbar index",
+        );
+        if let Some(m) = ui.stepper(
+            RectF::new(ix + iw - 116.0, ry + 3.0, 116.0, 28.0),
+            st.draft.taskbar.secondary_display_index as i32,
+            1,
+            0,
+            7,
+            "",
+        ) {
+            st.draft.taskbar.secondary_display_index = m as usize;
+        }
+        ry += 46.0;
+        ui.divider(ix, ry - 6.0, iw);
+        ui.row_label(
+            ix,
+            ry,
+            iw - 250.0,
+            "Horizontal / Vertical Offset",
+            "Nudge the embedded window after automatic placement",
+        );
+        if let Some(v) = ui.stepper(
+            RectF::new(ix + iw - 242.0, ry + 3.0, 116.0, 28.0),
+            st.draft.taskbar.window_offset_left,
+            1,
+            -800,
+            800,
+            "x",
+        ) {
+            st.draft.taskbar.window_offset_left = v;
+        }
+        if let Some(v) = ui.stepper(
+            RectF::new(ix + iw - 118.0, ry + 3.0, 118.0, 28.0),
+            st.draft.taskbar.window_offset_top,
+            1,
+            -20,
+            20,
+            "y",
+        ) {
+            st.draft.taskbar.window_offset_top = v;
+        }
+    }
+    y += tb_h + 16.0;
 
     // ---- Group 2: Display Items, Order & Exact Labels ----
     y = ui.section_heading(

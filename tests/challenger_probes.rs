@@ -363,6 +363,7 @@ fn probe_dock_state_multimonitor_negative_coords_missing_islands_and_anchors() {
         }),
         taskbar_visible: true,
         fullscreen_active: false,
+        ..Default::default()
     };
     let panel_cfg = PanelConfig::default();
     let tb_cfg = TaskbarConfig::default();
@@ -391,7 +392,7 @@ fn probe_dock_state_multimonitor_negative_coords_missing_islands_and_anchors() {
         36,
     );
     assert!(!r_inactive.is_dock_active);
-    assert_eq!(r_inactive.reason, PlacementReason::TaskbarLeft);
+    assert_eq!(r_inactive.reason, PlacementReason::TaskbarRight);
 
     // Multi-monitor: monitors[0] is non-home, monitors[1] is home on negative-X monitor [-1920..0]
     dock_not_running.running = true;
@@ -637,6 +638,9 @@ fn probe_live_binary_cli_flags_apply_cli_settings_and_quit() {
     cfg.general.show_notify_icon = false;
     cfg.main_wnd.hide_main_window = true;
     cfg.taskbar.show_taskbar_wnd = false;
+    cfg.panel.enable_dock = false;
+    cfg.panel.enable_standalone = false;
+    cfg.panel.slot = 0;
     cfg.save_atomic(&cfg_dir.join("config.toml")).unwrap();
 
     let dll_src = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL").map(PathBuf::from);

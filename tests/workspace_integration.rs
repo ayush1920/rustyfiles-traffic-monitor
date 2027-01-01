@@ -50,6 +50,9 @@ fn live_binary_startup_metrics_plugin_and_quit_ipc() {
     cfg.general.show_notify_icon = false;
     cfg.main_wnd.hide_main_window = true;
     cfg.taskbar.show_taskbar_wnd = false;
+    cfg.panel.enable_dock = false;
+    cfg.panel.enable_standalone = false;
+    cfg.panel.slot = 0;
     cfg.save_atomic(&cfg_dir.join("config.toml")).unwrap();
 
     let antigravity_src = std::env::var_os("TRAFFICMONITOR_TEST_PLUGIN_DLL").map(PathBuf::from);
@@ -164,6 +167,9 @@ fn live_binary_headless_smoke_and_uninstall_ipc() {
     cfg.general.show_notify_icon = false;
     cfg.main_wnd.hide_main_window = true;
     cfg.taskbar.show_taskbar_wnd = false;
+    cfg.panel.enable_dock = false;
+    cfg.panel.enable_standalone = false;
+    cfg.panel.slot = 0;
     cfg.save_atomic(&cfg_dir.join("config.toml")).unwrap();
 
     // 1. Headless smoke timer auto-exit
@@ -556,6 +562,7 @@ fn regression_dock_pid_liveness_away_unified_merged_narrow_gap_and_anchors() {
         }),
         taskbar_visible: true,
         fullscreen_active: false,
+        ..Default::default()
     };
     let panel_cfg = PanelConfig::default();
     let tb_cfg = TaskbarConfig::default();
@@ -609,7 +616,7 @@ fn regression_dock_pid_liveness_away_unified_merged_narrow_gap_and_anchors() {
             36,
         );
         assert!(!res.is_dock_active, "dead pid {dead_pid} should not be active");
-        assert_eq!(res.reason, PlacementReason::TaskbarLeft);
+        assert_eq!(res.reason, PlacementReason::TaskbarRight);
     }
 
     let mut dock_mon_away = mk_dock(std::process::id(), false, false, false);
