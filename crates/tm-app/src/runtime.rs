@@ -13,6 +13,7 @@ use crate::ipc::{
 use crate::menu::{MenuAction, show_context_menu};
 use crate::panel_layout::resolve_panel_default_text_color;
 use crate::panel_wnd::DetachedPanelWindow;
+use crate::taskbar_wnd::TaskbarWindow;
 use crate::tooltip_wnd::TooltipWindow;
 use crate::tray::TrayIcon;
 use crate::ui_dialogs::{
@@ -237,6 +238,7 @@ struct AppController {
     latest_metrics: MetricsUpdate,
     poller: MetricsPoller,
     panel: Option<DetachedPanelWindow>,
+    taskbar: Option<TaskbarWindow>,
     tooltip: Option<TooltipWindow>,
     tray: TrayIcon,
     coord_hwnd: HWND,
@@ -244,6 +246,7 @@ struct AppController {
     write_status_file: bool,
     config_dirty: bool,
     hover_on_panel: bool,
+    hover_on_taskbar: bool,
     appearance_preview: Option<(tm_config::AppearanceConfig, i32)>,
 }
 
@@ -264,7 +267,24 @@ impl AppController {
             v.push(p.hwnd().0 as isize);
             v.push(p.backdrop_hwnd().0 as isize);
         }
+        if let Some(ref t) = self.taskbar {
+            v.push(t.hwnd().0 as isize);
+        }
         v
+    }
+
+    fn plugin_hwnds(&self) -> (isize, isize) {
+        let main = self
+            .panel
+            .as_ref()
+            .map(|p| p.hwnd().0 as isize)
+            .unwrap_or(self.coord_hwnd.0 as isize);
+        let taskbar = self
+            .taskbar
+            .as_ref()
+            .map(|t| t.hwnd().0 as isize)
+            .unwrap_or(0);
+        (main, taskbar)
     }
 
     fn reload_look(&mut self) {
@@ -294,7 +314,7 @@ impl AppController {
             .dock_path
             .as_deref()
             .and_then(|p| DockState::load(p).ok());
-        self.render_panel();
+        self.render_all();
     }
 
     fn on_metrics_update(&mut self, mut upd: MetricsUpdate) {
@@ -339,7 +359,7 @@ impl AppController {
             &self.latest_metrics.sensor_backend,
         );
         update_settings_provider_state(&self.providers.live_statuses(), &self.providers.cells());
-        if self.hover_on_panel {
+        if self.hover_on_panel || self.hover_on_taskbar {
             let dcfg = self.display_cfg().into_owned();
             let eff_look = dcfg.effective_look(&self.look);
             if let Some(ref mut tip) = self.tooltip {
@@ -426,8 +446,7 @@ impl AppController {
             }
         }
         let frame = tm_engine::frame(&self.cfg, &self.latest_metrics.snapshot, &extras);
-        let wants_dock = self.cfg.taskbar.show_taskbar_wnd
-            && self.cfg.panel.enable_dock
+        let wants_dock = self.cfg.panel.enable_dock
             && self.cfg.panel.slot > 0
             && self.cfg.panel.edge == "auto";
         let attached = self.bridge.submit(
@@ -494,8 +513,26 @@ impl AppController {
         );
     }
 
+    fn render_taskbar(&mut self) {
+        let own = self.own_hwnds();
+        let dcfg = self.display_cfg().into_owned();
+        let eff_look = dcfg.effective_look(&self.look);
+        if let Some(ref mut taskbar) = self.taskbar {
+            taskbar.update_and_render(
+                &dcfg,
+                &eff_look,
+                &self.latest_metrics.snapshot,
+                &self.plugins,
+                &own,
+            );
+        }
+        let (main, tb) = self.plugin_hwnds();
+        self.plugins.update_hwnds(main, tb);
+    }
+
     fn render_all(&mut self) {
         self.render_panel();
+        self.render_taskbar();
         self.sync_tray();
     }
 
@@ -685,6 +722,7 @@ impl AppController {
             }
             MenuAction::TogglePanel => {
                 self.cfg.taskbar.show_taskbar_wnd = !self.cfg.taskbar.show_taskbar_wnd;
+                self.cfg.taskbar.taskbar_wnd_schema = true;
                 self.apply_updated_config(self.cfg.clone());
             }
             MenuAction::ToggleFloating => {
@@ -793,13 +831,20 @@ impl AppController {
 
     fn handle_ui_event(&mut self, ev: UiEvent) {
         match ev {
-            UiEvent::PanelPaint => self.render_panel(),
+            UiEvent::PanelPaint => self.render_all(),
             UiEvent::PanelDpiChanged(dpi) => {
                 if let Some(ref mut p) = self.panel {
                     p.set_dpi(dpi);
                 }
                 self.plugins.update_dpi(dpi, dpi);
-                self.render_panel();
+                self.render_all();
+            }
+            UiEvent::TaskbarDpiChanged(dpi) => {
+                if let Some(ref mut t) = self.taskbar {
+                    t.set_dpi(dpi);
+                }
+                self.plugins.update_dpi(dpi, dpi);
+                self.render_taskbar();
             }
             UiEvent::PanelMoved {
                 x,
@@ -849,8 +894,108 @@ impl AppController {
             }
             UiEvent::PanelLeave => {
                 self.hover_on_panel = false;
-                if let Some(ref mut tip) = self.tooltip {
+                if !self.hover_on_taskbar
+                    && let Some(ref mut tip) = self.tooltip
+                {
                     tip.hide();
+                }
+            }
+            UiEvent::TaskbarHover(_x, _y) => {
+                self.hover_on_taskbar = true;
+                let dcfg = self.display_cfg().into_owned();
+                if let Some(ref t) = self.taskbar
+                    && dcfg.taskbar.show_tool_tip
+                    && let Some(ref mut tip) = self.tooltip
+                {
+                    let mut cur = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut cur);
+                    }
+                    let eff_look = dcfg.effective_look(&self.look);
+                    tip.show_or_update(
+                        t.window_rect(),
+                        cur,
+                        t.dpi(),
+                        &dcfg,
+                        &eff_look,
+                        &self.latest_metrics.snapshot,
+                        &self.plugins,
+                        &self.providers.cells(),
+                    );
+                }
+            }
+            UiEvent::TaskbarLeave => {
+                self.hover_on_taskbar = false;
+                if !self.hover_on_panel
+                    && let Some(ref mut tip) = self.tooltip
+                {
+                    tip.hide();
+                }
+            }
+            UiEvent::TaskbarMouse { kind, x, y } => {
+                let taskbar_hwnd = self
+                    .taskbar
+                    .as_ref()
+                    .map(|t| t.hwnd())
+                    .unwrap_or(self.coord_hwnd);
+                let hit_plugin = self.taskbar.as_ref().and_then(|t| {
+                    t.plan().hit_test(x, y).and_then(|placed| {
+                        placed
+                            .item
+                            .plugin_indices
+                            .map(|(pi, ii)| (pi, ii, x - placed.x, y - placed.y))
+                    })
+                });
+                let mut handled_by_plugin = false;
+                if let Some((p_idx, i_idx, rel_x, rel_y)) = hit_plugin
+                    && let Some(plugin) = self.plugins.plugin(p_idx)
+                    && let Some(p_item) = plugin.item(i_idx)
+                {
+                    let m_type = match kind {
+                        MouseClickKind::LeftUp => MouseEventType::LeftClick,
+                        MouseClickKind::DoubleClick => MouseEventType::DoubleClick,
+                        MouseClickKind::RightUp => MouseEventType::RightClick,
+                        MouseClickKind::Wheel(_) => MouseEventType::LeftClick,
+                    };
+                    if p_item.on_mouse_event(
+                        m_type,
+                        rel_x,
+                        rel_y,
+                        taskbar_hwnd.0 as isize,
+                        MouseEventFlag::TaskbarWnd,
+                    ) != 0
+                    {
+                        handled_by_plugin = true;
+                        self.render_taskbar();
+                    }
+                }
+                if !handled_by_plugin {
+                    match kind {
+                        MouseClickKind::LeftUp | MouseClickKind::Wheel(_) => {}
+                        MouseClickKind::DoubleClick => {
+                            let act = self.cfg.taskbar.double_click_action;
+                            let exe = self.cfg.taskbar.double_click_exe.clone();
+                            self.run_double_click_action(act, &exe);
+                        }
+                        MouseClickKind::RightUp => {
+                            if let Some(ref mut tip) = self.tooltip {
+                                tip.hide();
+                            }
+                            let mut pt = POINT::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            let act = show_context_menu(
+                                self.coord_hwnd,
+                                pt.x,
+                                pt.y,
+                                &self.cfg,
+                                &self.latest_metrics.adapters,
+                                &self.plugins,
+                            );
+                            self.execute_menu_action(act, self.coord_hwnd);
+                        }
+                    }
                 }
             }
             UiEvent::PanelMouse {
@@ -968,7 +1113,7 @@ impl AppController {
                     }
                 }
             }
-            UiEvent::DisplayConfigChanged => self.render_panel(),
+            UiEvent::DisplayConfigChanged => self.render_all(),
             UiEvent::TrayLeftClick | UiEvent::TrayDoubleClick => {
                 let act = self.cfg.main_wnd.double_click_action;
                 let exe = self.cfg.main_wnd.double_click_exe.clone();
@@ -1040,8 +1185,8 @@ impl AppController {
                 self.appearance_preview = Some((appearance, corner_radius));
                 let dcfg = self.display_cfg().into_owned();
                 refresh_secondary_appearance(&dcfg, &self.look);
-                self.render_panel();
-                if self.hover_on_panel
+                self.render_all();
+                if (self.hover_on_panel || self.hover_on_taskbar)
                     && let Some(ref mut tip) = self.tooltip
                 {
                     let eff_look = dcfg.effective_look(&self.look);
@@ -1057,7 +1202,7 @@ impl AppController {
             UiEvent::ClearAppearancePreview => {
                 if self.appearance_preview.take().is_some() {
                     refresh_secondary_appearance(&self.cfg, &self.look);
-                    self.render_panel();
+                    self.render_all();
                 }
             }
             UiEvent::RefreshProvidersNow => {
@@ -1237,7 +1382,6 @@ fn choose_placement(cfg: &mut AppConfig, slot: u8) {
     }
     cfg.panel.monitor = 0;
     cfg.panel.dock_anchor = tm_config::DockAnchor::Auto;
-    cfg.taskbar.show_taskbar_wnd = true;
 }
 
 pub fn run() -> i32 {
@@ -1428,12 +1572,14 @@ pub fn run() -> i32 {
     plugins.push_extended_info(build_extended_info(&cfg, &look));
 
     let panel = DetachedPanelWindow::create();
+    let taskbar = TaskbarWindow::create();
     let tooltip = TooltipWindow::create();
     let tray = TrayIcon::new(coord_hwnd);
 
     let panel_hwnd = panel.as_ref().map(|p| p.hwnd().0 as isize).unwrap_or(0);
+    let taskbar_hwnd = taskbar.as_ref().map(|t| t.hwnd().0 as isize).unwrap_or(0);
     let panel_dpi = panel.as_ref().map(|p| p.dpi()).unwrap_or(96);
-    plugins.update_hwnds(panel_hwnd, panel_hwnd);
+    plugins.update_hwnds(panel_hwnd, taskbar_hwnd);
     plugins.update_dpi(panel_dpi, panel_dpi);
 
     let metrics_queues = Arc::clone(&queues);
@@ -1491,6 +1637,7 @@ pub fn run() -> i32 {
         latest_metrics: initial_metrics,
         poller,
         panel,
+        taskbar,
         tooltip,
         tray,
         coord_hwnd,
@@ -1498,6 +1645,7 @@ pub fn run() -> i32 {
         write_status_file,
         config_dirty: false,
         hover_on_panel: false,
+        hover_on_taskbar: false,
         appearance_preview: None,
     };
 
@@ -1588,7 +1736,7 @@ pub fn run() -> i32 {
                     2 => controller.handle_ui_event(UiEvent::TrayRightClick),
                     _ => {}
                 }
-                controller.render_panel();
+                controller.render_all();
             }
             if unsafe_take_history_save_tick() {
                 history_save_ticks = history_save_ticks.saturating_add(1);
@@ -1630,6 +1778,7 @@ pub fn run() -> i32 {
     close_all_dialogs();
     controller.tray.remove();
     controller.panel.take();
+    controller.taskbar.take();
     controller.tooltip.take();
     controller.plugins.unload_all();
     crate::fluent_ui::shutdown_d2d();

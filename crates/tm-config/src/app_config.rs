@@ -253,6 +253,10 @@ impl Default for MainWndConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskbarConfig {
+    /// Internal schema flag so configs that reused `show_taskbar_wnd` as the HUD/Dock
+    /// master switch migrate once: keep HUD/Dock, restore the taskbar window switch.
+    #[serde(default = "default_taskbar_wnd_schema_missing")]
+    pub taskbar_wnd_schema: bool,
     pub show_taskbar_wnd: bool,
     pub back_color: ColorRef,
     pub transparent_color: ColorRef,
@@ -308,7 +312,8 @@ impl Default for TaskbarConfig {
         default_items.add(DisplayItem::CpuTemp);
 
         Self {
-            show_taskbar_wnd: true,
+            taskbar_wnd_schema: true,
+            show_taskbar_wnd: false,
             back_color: ColorRef::BLACK,
             transparent_color: ColorRef::BLACK,
             status_bar_color: ColorRef(0x005A_5A5A),
@@ -338,7 +343,7 @@ impl Default for TaskbarConfig {
             digits_number: 3,
             horizontal_arrange: false,
             show_status_bar: false,
-            tbar_wnd_on_left: true,
+            tbar_wnd_on_left: false,
             tbar_wnd_snap: false,
             cm_graph_type: true,
             show_graph_dashed_box: false,
@@ -387,6 +392,10 @@ impl TaskbarConfig {
 }
 
 fn default_v2_missing() -> bool {
+    false
+}
+
+fn default_taskbar_wnd_schema_missing() -> bool {
     false
 }
 
@@ -797,6 +806,17 @@ impl AppConfig {
             }
             self.panel.display_mode_v2 = true;
         }
+
+        // One-time migration: older TOML reused `show_taskbar_wnd` as the HUD/Dock master switch.
+        // Keep HUD/Dock visibility, and leave the restored taskbar window off.
+        if !self.taskbar.taskbar_wnd_schema {
+            if !self.taskbar.show_taskbar_wnd {
+                self.panel.enable_dock = false;
+                self.panel.enable_standalone = false;
+            }
+            self.taskbar.show_taskbar_wnd = false;
+            self.taskbar.taskbar_wnd_schema = true;
+        }
         self.panel.clamp_values();
     }
 
@@ -945,6 +965,9 @@ mod tests {
         assert_eq!(cfg.panel.opacity, 0xD0);
         assert_eq!(cfg.panel.dock_anchor, DockAnchor::Auto);
         assert_eq!(cfg.taskbar.display_item_mask, 47);
+        assert!(!cfg.taskbar.show_taskbar_wnd);
+        assert!(!cfg.taskbar.tbar_wnd_on_left);
+        assert!(cfg.taskbar.taskbar_wnd_schema);
 
         let dir = std::env::temp_dir().join("tm_config_app_test");
         let _ = std::fs::create_dir_all(&dir);
@@ -955,5 +978,49 @@ mod tests {
         let loaded = AppConfig::load_or_default(&path).unwrap();
         assert_eq!(cfg, loaded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_show_taskbar_wnd_master_migrates_without_enabling_taskbar_window() {
+        let toml = r#"
+version = 1
+
+[taskbar]
+show_taskbar_wnd = true
+
+[panel]
+display_mode_v2 = true
+enable_dock = true
+enable_standalone = true
+slot = 1
+"#;
+        let cfg = AppConfig::from_toml_str(toml).unwrap();
+        assert!(cfg.taskbar.taskbar_wnd_schema);
+        assert!(
+            !cfg.taskbar.show_taskbar_wnd,
+            "legacy HUD master flag must not turn on the restored taskbar window"
+        );
+        assert!(cfg.panel.enable_dock);
+        assert!(cfg.panel.enable_standalone);
+    }
+
+    #[test]
+    fn legacy_hidden_master_keeps_hud_and_dock_off() {
+        let toml = r#"
+version = 1
+
+[taskbar]
+show_taskbar_wnd = false
+
+[panel]
+display_mode_v2 = true
+enable_dock = true
+enable_standalone = true
+slot = 1
+"#;
+        let cfg = AppConfig::from_toml_str(toml).unwrap();
+        assert!(!cfg.taskbar.show_taskbar_wnd);
+        assert!(!cfg.panel.enable_dock);
+        assert!(!cfg.panel.enable_standalone);
     }
 }

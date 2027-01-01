@@ -216,10 +216,7 @@ impl DetachedPanelWindow {
         extras: &[tm_engine::Cell],
         frame: &tm_engine::Frame,
     ) {
-        if self.hwnd.0.is_null()
-            || !cfg.panel.enable_standalone
-            || !cfg.taskbar.show_taskbar_wnd
-        {
+        if self.hwnd.0.is_null() || !cfg.panel.enable_standalone {
             self.hide();
             return;
         }

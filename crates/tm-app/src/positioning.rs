@@ -46,13 +46,55 @@ pub struct PanelPlacement {
     pub reason: PlacementReason,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SystemTaskbarBounds {
     pub taskbar: DockRect,
     pub start_btn: Option<DockRect>,
     pub tray_notify: Option<DockRect>,
     pub taskbar_visible: bool,
     pub fullscreen_active: bool,
+    pub is_win11: bool,
+    pub center_aligned: bool,
+    pub widgets_shown: bool,
+    pub is_secondary: bool,
+    pub dpi: i32,
+    pub rebar: Option<DockRect>,
+    pub task_list: Option<DockRect>,
+    pub taskbar_hwnd: isize,
+    pub parent_hwnd: isize,
+    pub rebar_hwnd: isize,
+    pub task_list_hwnd: isize,
+}
+
+impl Default for SystemTaskbarBounds {
+    fn default() -> Self {
+        Self {
+            taskbar: DockRect::default(),
+            start_btn: None,
+            tray_notify: None,
+            taskbar_visible: false,
+            fullscreen_active: false,
+            is_win11: false,
+            center_aligned: true,
+            widgets_shown: false,
+            is_secondary: false,
+            dpi: 96,
+            rebar: None,
+            task_list: None,
+            taskbar_hwnd: 0,
+            parent_hwnd: 0,
+            rebar_hwnd: 0,
+            task_list_hwnd: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TaskbarWndPlacement {
+    pub visible: bool,
+    pub rect: DockRect,
+    pub reason: PlacementReason,
+    pub classical: bool,
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -413,6 +455,109 @@ pub fn compute_taskbar_panel_rect(
             is_dock_active: false,
             reason: PlacementReason::TaskbarRight,
         }
+    }
+}
+
+fn dpi_scale(v: i32, dpi: i32) -> i32 {
+    ((v as i64 * dpi.max(96) as i64) / 96) as i32
+}
+
+/// Places the original-style taskbar window on Win10/Win11 Explorer bars.
+/// Coordinates are screen pixels. Hidden or missing hosts return `visible = false`.
+pub fn compute_taskbar_wnd_placement(
+    bounds: &SystemTaskbarBounds,
+    cfg: &TaskbarConfig,
+    wnd_w: i32,
+    wnd_h: i32,
+) -> TaskbarWndPlacement {
+    if bounds.fullscreen_active {
+        return TaskbarWndPlacement {
+            visible: false,
+            rect: DockRect::default(),
+            reason: PlacementReason::HiddenFullscreen,
+            classical: false,
+        };
+    }
+    if !bounds.taskbar_visible || !bounds.taskbar.is_valid() {
+        return TaskbarWndPlacement {
+            visible: false,
+            rect: DockRect::default(),
+            reason: PlacementReason::NoHostFound,
+            classical: false,
+        };
+    }
+
+    let tb = bounds.taskbar;
+    let dpi = bounds.dpi.max(96);
+    let w = wnd_w.max(24);
+    let h = wnd_h.max(16).min(tb.height().max(16));
+    let classical = !bounds.is_win11 && bounds.rebar.is_some() && bounds.task_list.is_some();
+    let on_left = cfg.tbar_wnd_on_left && (!bounds.is_win11 || bounds.center_aligned);
+
+    let mut left = if classical {
+        let list = bounds.task_list.unwrap();
+        if on_left {
+            list.left
+        } else {
+            list.right - w + dpi_scale(2, dpi)
+        }
+    } else if on_left {
+        if cfg.tbar_wnd_snap {
+            if let Some(start) = bounds.start_btn {
+                start.left - w - dpi_scale(2, dpi)
+            } else {
+                tb.left + dpi_scale(cfg.taskbar_left_space_win11.max(0), dpi)
+            }
+        } else if bounds.widgets_shown {
+            tb.left + dpi_scale(2, dpi) + dpi_scale(cfg.taskbar_left_space_win11.max(0), dpi)
+        } else {
+            tb.left + dpi_scale(2, dpi)
+        }
+    } else {
+        let notify_left = if let Some(notify) = bounds.tray_notify {
+            notify.left
+        } else if bounds.is_secondary {
+            tb.right - dpi_scale(88, dpi)
+        } else {
+            tb.right - dpi_scale(cfg.taskbar_right_space_win11.max(0), dpi)
+        };
+        let mut x = notify_left - w + dpi_scale(2, dpi);
+        if cfg.avoid_overlap_with_widgets && bounds.widgets_shown && !bounds.center_aligned {
+            x -= dpi_scale(cfg.taskbar_left_space_win11.max(0), dpi);
+        }
+        x
+    };
+
+    left += dpi_scale(cfg.window_offset_left, dpi);
+    if left + w > tb.right {
+        left = (tb.right - w).max(tb.left);
+    }
+    if left < tb.left {
+        left = tb.left;
+    }
+
+    let mut top = tb.top + (tb.height() - h) / 2 + dpi_scale(cfg.window_offset_top, dpi);
+    if top + h > tb.bottom {
+        top = (tb.bottom - h).max(tb.top);
+    }
+    if top < tb.top {
+        top = tb.top;
+    }
+
+    TaskbarWndPlacement {
+        visible: true,
+        rect: DockRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        },
+        reason: if on_left {
+            PlacementReason::TaskbarLeft
+        } else {
+            PlacementReason::TaskbarRight
+        },
+        classical,
     }
 }
 
@@ -799,6 +944,8 @@ fn screen(a: DockRect, c: &PanelConfig, w: i32, h: i32, fullscreen: bool) -> Pan
         },
     }
 }
+
+    #[cfg(test)]
     #[test]
     fn no_shell_uses_selected_edge_and_clamps() {
         let area = DockRect {
@@ -819,6 +966,7 @@ fn screen(a: DockRect, c: &PanelConfig, w: i32, h: i32, fullscreen: bool) -> Pan
         assert_eq!(screen(area, &cfg, 1500, 1100, false).rect, area);
     }
 
+    #[cfg(test)]
     #[test]
     fn free_flow_clamps_strictly_inside_work_area_and_never_covers_taskbar() {
         // 1920x1080 screen with 48px bottom taskbar -> work_area bottom is 1032
@@ -846,6 +994,7 @@ fn screen(a: DockRect, c: &PanelConfig, w: i32, h: i32, fullscreen: bool) -> Pan
         assert!(p3.rect.right <= work.right && p3.rect.bottom <= work.bottom);
     }
 
+    #[cfg(test)]
     #[test]
     fn free_flow_remembers_monitor_recovers_when_disconnected_and_never_leaves_desktop() {
         let mon1 = MonitorSnapshotInfo {
@@ -941,34 +1090,179 @@ fn find_child_w(parent: HWND, class_name: &str) -> Option<HWND> {
         .filter(|h| !h.0.is_null())
 }
 
-/// Queries live Windows `Shell_TrayWnd`, `Start`, `TrayNotifyWnd`, and fullscreen state.
-pub fn probe_system_taskbar(own_hwnds: &[isize]) -> SystemTaskbarBounds {
-    let mut out = SystemTaskbarBounds::default();
-    out.fullscreen_active = is_fullscreen_foreground(own_hwnds);
-
-    let Some(tb_hwnd) = find_window_w("Shell_TrayWnd") else {
-        return out;
-    };
+fn window_rect_if_visible(hwnd: HWND) -> Option<DockRect> {
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            let rect = rect_to_dock_rect(r);
+            if rect.is_valid() {
+                return Some(rect);
+            }
+        }
+    }
+    None
+}
+
+fn read_hkcu_dword(subkey: &str, value: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let sub = subkey
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let val = value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val.as_ptr()),
+            None,
+            None,
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok.then_some(data)
+    }
+}
+
+fn enumerate_secondary_taskbars() -> Vec<HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut cls = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+        if len > 0 {
+            let name = String::from_utf16_lossy(&cls[..len as usize]);
+            if name == "Shell_SecondaryTrayWnd" {
+                let list = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+                list.push(hwnd);
+            }
+        }
+        true.into()
+    }
+
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize));
+    }
+    list.sort_by_key(|hwnd| {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(*hwnd, &mut r);
+        }
+        (r.left, r.top)
+    });
+    list
+}
+
+fn fill_taskbar_children(out: &mut SystemTaskbarBounds, tb_hwnd: HWND) {
+    unsafe {
+        out.taskbar_hwnd = tb_hwnd.0 as isize;
         out.taskbar_visible = IsWindowVisible(tb_hwnd).as_bool();
         let mut r = RECT::default();
         if GetWindowRect(tb_hwnd, &mut r).is_ok() {
             out.taskbar = rect_to_dock_rect(r);
         }
+        if out.taskbar.is_valid() && (out.taskbar.width() <= 2 || out.taskbar.height() <= 2) {
+            out.taskbar_visible = false;
+        }
+        out.is_win11 = find_child_w(tb_hwnd, "Windows.UI.Composition.DesktopWindowContentBridge")
+            .is_some();
         if let Some(start_hwnd) = find_child_w(tb_hwnd, "Start") {
-            let mut sr = RECT::default();
-            if IsWindowVisible(start_hwnd).as_bool() && GetWindowRect(start_hwnd, &mut sr).is_ok() {
-                out.start_btn = Some(rect_to_dock_rect(sr));
-            }
+            out.start_btn = window_rect_if_visible(start_hwnd);
         }
         if let Some(notify_hwnd) = find_child_w(tb_hwnd, "TrayNotifyWnd") {
-            let mut nr = RECT::default();
-            if IsWindowVisible(notify_hwnd).as_bool() && GetWindowRect(notify_hwnd, &mut nr).is_ok()
-            {
-                out.tray_notify = Some(rect_to_dock_rect(nr));
+            out.tray_notify = window_rect_if_visible(notify_hwnd);
+        }
+        let rebar = find_child_w(tb_hwnd, "ReBarWindow32")
+            .or_else(|| find_child_w(tb_hwnd, "WorkerW"));
+        if let Some(rebar_hwnd) = rebar {
+            out.rebar_hwnd = rebar_hwnd.0 as isize;
+            out.rebar = window_rect_if_visible(rebar_hwnd);
+            let task_list = find_child_w(rebar_hwnd, "MSTaskSwWClass")
+                .or_else(|| find_child_w(rebar_hwnd, "MSTaskListWClass"));
+            if let Some(list_hwnd) = task_list {
+                out.task_list_hwnd = list_hwnd.0 as isize;
+                out.task_list = window_rect_if_visible(list_hwnd);
             }
         }
+        out.parent_hwnd = if out.is_win11 {
+            tb_hwnd.0 as isize
+        } else if out.rebar_hwnd != 0 {
+            out.rebar_hwnd
+        } else {
+            tb_hwnd.0 as isize
+        };
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(tb_hwnd) as i32;
+        out.dpi = if dpi > 0 { dpi } else { 96 };
+        out.center_aligned = read_hkcu_dword(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            "TaskbarAl",
+        )
+        .unwrap_or(1)
+            != 0;
+        out.widgets_shown = read_hkcu_dword(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            "TaskbarDa",
+        )
+        .unwrap_or(0)
+            != 0;
     }
+}
+
+/// Queries live Windows `Shell_TrayWnd`, `Start`, `TrayNotifyWnd`, and fullscreen state.
+pub fn probe_system_taskbar(own_hwnds: &[isize]) -> SystemTaskbarBounds {
+    probe_taskbar_host(own_hwnds, false, 0)
+}
+
+/// Probes the primary or a secondary Explorer taskbar for the embedded taskbar window.
+pub fn probe_taskbar_host(
+    own_hwnds: &[isize],
+    secondary: bool,
+    secondary_index: usize,
+) -> SystemTaskbarBounds {
+    let mut out = SystemTaskbarBounds::default();
+    out.fullscreen_active = is_fullscreen_foreground(own_hwnds);
+    out.is_secondary = secondary;
+
+    let tb_hwnd = if secondary {
+        enumerate_secondary_taskbars()
+            .get(secondary_index)
+            .copied()
+            .or_else(|| find_window_w("Shell_SecondaryTrayWnd"))
+    } else {
+        find_window_w("Shell_TrayWnd")
+    };
+    let Some(tb_hwnd) = tb_hwnd else {
+        return out;
+    };
+    fill_taskbar_children(&mut out, tb_hwnd);
+    out.fullscreen_active = is_fullscreen_foreground(own_hwnds);
+    out.is_secondary = secondary;
     out
 }
 
@@ -1138,13 +1432,16 @@ mod tests {
             }),
             taskbar_visible: true,
             fullscreen_active: false,
+            ..Default::default()
         };
+        let mut tb_cfg = TaskbarConfig::default();
+        tb_cfg.tbar_wnd_on_left = true;
         let res_dead_pid = resolve_panel_placement(
             Some(&dock_away),
             |_| false, // dead PID
             &sys_tb,
             &cfg,
-            &TaskbarConfig::default(),
+            &tb_cfg,
             180,
             40,
         );
@@ -1197,6 +1494,7 @@ mod tests {
             }),
             taskbar_visible: true,
             fullscreen_active: false,
+            ..Default::default()
         };
         let cfg = PanelConfig::default();
         let mut tb_cfg = TaskbarConfig::default();
@@ -1211,5 +1509,150 @@ mod tests {
         tb_cfg.tbar_wnd_snap = true;
         let res_snap = compute_taskbar_panel_rect(&sys_tb, &cfg, &tb_cfg, 150, 38);
         assert_eq!(res_snap.rect.left, 58);
+    }
+
+    fn win11_bounds() -> SystemTaskbarBounds {
+        SystemTaskbarBounds {
+            taskbar: DockRect {
+                left: 0,
+                top: 1032,
+                right: 1920,
+                bottom: 1080,
+            },
+            start_btn: Some(DockRect {
+                left: 860,
+                top: 1036,
+                right: 908,
+                bottom: 1076,
+            }),
+            tray_notify: Some(DockRect {
+                left: 1680,
+                top: 1032,
+                right: 1920,
+                bottom: 1080,
+            }),
+            taskbar_visible: true,
+            fullscreen_active: false,
+            is_win11: true,
+            center_aligned: true,
+            widgets_shown: false,
+            dpi: 96,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn taskbar_wnd_right_left_missing_anchors_widgets_secondary_and_hidden() {
+        let mut cfg = TaskbarConfig::default();
+        cfg.window_offset_left = 0;
+        cfg.window_offset_top = 0;
+        cfg.tbar_wnd_on_left = false;
+        let bounds = win11_bounds();
+        let right = compute_taskbar_wnd_placement(&bounds, &cfg, 150, 32);
+        assert!(right.visible);
+        assert_eq!(right.reason, PlacementReason::TaskbarRight);
+        assert_eq!(right.rect.right, 1680 - 150 + 2 + 150);
+        assert_eq!(right.rect.left, 1680 - 150 + 2);
+
+        cfg.tbar_wnd_on_left = true;
+        let left = compute_taskbar_wnd_placement(&bounds, &cfg, 150, 32);
+        assert_eq!(left.reason, PlacementReason::TaskbarLeft);
+        assert_eq!(left.rect.left, 2);
+
+        cfg.tbar_wnd_snap = true;
+        let snap = compute_taskbar_wnd_placement(&bounds, &cfg, 150, 32);
+        assert_eq!(snap.rect.right, 860 - 2);
+
+        let mut no_start = bounds;
+        no_start.start_btn = None;
+        cfg.tbar_wnd_snap = true;
+        let fallback_left = compute_taskbar_wnd_placement(&no_start, &cfg, 150, 32);
+        assert_eq!(fallback_left.rect.left, cfg.taskbar_left_space_win11);
+
+        let mut no_notify = bounds;
+        no_notify.tray_notify = None;
+        cfg.tbar_wnd_on_left = false;
+        cfg.tbar_wnd_snap = false;
+        let fallback_right = compute_taskbar_wnd_placement(&no_notify, &cfg, 150, 32);
+        assert_eq!(
+            fallback_right.rect.left,
+            1920 - cfg.taskbar_right_space_win11 - 150 + 2
+        );
+
+        let mut widgets = bounds;
+        widgets.center_aligned = false;
+        widgets.widgets_shown = true;
+        cfg.avoid_overlap_with_widgets = true;
+        cfg.tbar_wnd_on_left = false;
+        let avoided = compute_taskbar_wnd_placement(&widgets, &cfg, 150, 32);
+        assert_eq!(
+            avoided.rect.left,
+            1680 - 150 + 2 - cfg.taskbar_left_space_win11
+        );
+
+        let mut left_align = bounds;
+        left_align.center_aligned = false;
+        cfg.avoid_overlap_with_widgets = false;
+        cfg.tbar_wnd_on_left = true;
+        let forced_right = compute_taskbar_wnd_placement(&left_align, &cfg, 150, 32);
+        assert_eq!(forced_right.reason, PlacementReason::TaskbarRight);
+
+        let mut secondary = bounds;
+        secondary.is_secondary = true;
+        secondary.tray_notify = None;
+        cfg.tbar_wnd_on_left = false;
+        let sec = compute_taskbar_wnd_placement(&secondary, &cfg, 120, 32);
+        assert_eq!(sec.rect.left, 1920 - 88 - 120 + 2);
+
+        let mut hidden = bounds;
+        hidden.taskbar_visible = false;
+        let hid = compute_taskbar_wnd_placement(&hidden, &cfg, 150, 32);
+        assert!(!hid.visible);
+        assert_eq!(hid.reason, PlacementReason::NoHostFound);
+
+        let mut fs = bounds;
+        fs.fullscreen_active = true;
+        let hidden_fs = compute_taskbar_wnd_placement(&fs, &cfg, 150, 32);
+        assert!(!hidden_fs.visible);
+        assert_eq!(hidden_fs.reason, PlacementReason::HiddenFullscreen);
+    }
+
+    #[test]
+    fn classical_taskbar_wnd_uses_task_list_edges() {
+        let bounds = SystemTaskbarBounds {
+            taskbar: DockRect {
+                left: 0,
+                top: 1040,
+                right: 1920,
+                bottom: 1080,
+            },
+            taskbar_visible: true,
+            is_win11: false,
+            rebar: Some(DockRect {
+                left: 60,
+                top: 1040,
+                right: 1600,
+                bottom: 1080,
+            }),
+            task_list: Some(DockRect {
+                left: 60,
+                top: 1040,
+                right: 1600,
+                bottom: 1080,
+            }),
+            dpi: 96,
+            ..Default::default()
+        };
+        let mut cfg = TaskbarConfig::default();
+        cfg.window_offset_left = 0;
+        cfg.window_offset_top = 0;
+        cfg.tbar_wnd_on_left = false;
+        let right = compute_taskbar_wnd_placement(&bounds, &cfg, 140, 28);
+        assert!(right.classical);
+        assert_eq!(right.rect.left, 1600 - 140 + 2);
+
+        cfg.tbar_wnd_on_left = true;
+        let left = compute_taskbar_wnd_placement(&bounds, &cfg, 140, 28);
+        assert_eq!(left.rect.left, 60);
     }
 }

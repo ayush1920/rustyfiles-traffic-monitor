@@ -28,6 +28,8 @@ pub mod positioning;
 #[cfg(windows)]
 pub mod runtime;
 #[cfg(windows)]
+pub mod taskbar_wnd;
+#[cfg(windows)]
 pub mod settings;
 #[cfg(windows)]
 pub mod skin_render;

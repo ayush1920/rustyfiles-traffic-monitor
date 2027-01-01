@@ -730,6 +730,9 @@ pub fn import_traffic_monitor_ini_str(content: &str) -> AppConfig {
         }
     }
 
+    // Original INI `show_task_bar_wnd` already means the taskbar window, so skip the
+    // rustyfiles HUD-master migration and keep the imported value.
+    cfg.taskbar.taskbar_wnd_schema = true;
     cfg.normalize();
     cfg
 }
@@ -857,6 +860,8 @@ antigravity_gemini = G
         assert_eq!(cfg.alerts.traffic_tip_value, 500);
         assert_eq!(cfg.alerts.memory_usage_tip.tip_value, 90);
         assert_eq!(cfg.taskbar.display_item_mask, 47);
+        assert!(cfg.taskbar.show_taskbar_wnd);
+        assert!(cfg.taskbar.taskbar_wnd_schema);
         assert_eq!(cfg.panel.left_gap, 16);
         assert_eq!(cfg.history.view_type, HistoryTrafficViewType::Month);
         assert_eq!(
